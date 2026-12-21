@@ -1,0 +1,514 @@
+# wireview-openwrt
+
+One command that turns an OpenWrt 24.10 or 25.12 router into a WireGuard VPN
+server. It installs the packages it needs, creates the VPN interface, firewall
+zone and rule, and adds a LuCI page (VPN > WireGuard Clients) for adding and
+removing clients. It can also set up a DDNS name. At the end it prints the
+first client's QR code in the terminal, ready to scan with the WireGuard app.
+
+Already running WireGuard on the router? You can
+[install only the page](#already-have-wireguard-install-only-the-luci-page).
+
+<img src="docs/screenshots/luci-clients-page.png" alt="The WireGuard Clients page in LuCI: two clients with green online dots, their VPN addresses, last handshake, data use, and buttons for QR / Config, Disable and Delete">
+
+## Install
+
+Log in to the router over SSH as root (for example `ssh root@192.168.1.1`) and
+run:
+
+    wget -O /tmp/wg.sh https://raw.githubusercontent.com/harshyadav-bd/wireview-openwrt/main/wg-install.sh && sh /tmp/wg.sh
+
+The script is saved to a file first, not piped into `sh`, because it asks you
+questions and needs to read your answers from the keyboard; if you pipe it
+into `sh`, it stops without changing anything and prints this command.
+
+Nothing on the router changes until you have answered every question, read the
+summary and typed `y` (or pressed Enter) at `Apply? [Y/n]`.
+
+`/tmp` is emptied when the router reboots. To run the script again later, run
+the same command again.
+
+### Already have WireGuard? Install only the LuCI page
+
+If the router already runs a WireGuard server and you only want the page for
+managing its clients, run this instead:
+
+    wget -O /tmp/wg-clients.sh https://raw.githubusercontent.com/harshyadav-bd/wireview-openwrt/main/wg-clients-install.sh && sh /tmp/wg-clients.sh
+
+It asks nothing and changes no settings: no interface, firewall rule, key or
+client is touched. It adds the page's four files (listed under
+[What it changes on the router](#what-it-changes-on-the-router)) and reloads
+LuCI. If `luci-proto-wireguard` is missing it installs that package first and
+asks you to reboot once. Then log out of LuCI, log back in, and open
+VPN > WireGuard Clients; see
+[Managing clients in LuCI](#managing-clients-in-luci).
+
+The page shows every WireGuard interface on the router with its existing
+clients. Two things differ for clients you created before installing it:
+
+- **QR / Config** is available only for clients whose private key is stored
+  on the router. For the others the button is disabled; they keep working, and
+  clients you add through the page get a QR code.
+- Open **Client settings** once to check the public address clients connect
+  to. The page proposes your DDNS name or public WAN address.
+
+`sh /tmp/wg-clients.sh remove` takes the page off again and leaves your
+clients alone.
+
+Do not use the full installer above for this: on a router that already has
+WireGuard it leaves your interface untouched and sets up a second one beside
+it.
+
+## Requirements
+
+- OpenWrt 24.10 or 25.12. On other releases the script warns you and asks
+  `Continue anyway? [y/N]`; they are untested.
+- A root shell on the router (SSH).
+- Internet access from the router: it downloads packages, and the LuCI page if
+  `wg-clients-install.sh` is not in the same folder as the script.
+- About 2 MB (2048 KB) free in `/overlay` when packages need installing. The
+  script checks this before changing anything.
+- LuCI, for the client page. Without it the VPN still works, but the page
+  cannot be installed.
+- No unsaved settings changes. If LuCI shows pending changes (top right), or
+  `uci changes` prints anything, apply or revert them first.
+
+## What it asks
+
+Each answer is checked, and you are asked again if it is not valid. Press
+Enter to accept the default shown in brackets.
+
+| Prompt | Default | What it accepts |
+|---|---|---|
+| `WireGuard UDP port` | `51820`, or the next port above it that nothing on the router uses | 1 to 65535, not used by another WireGuard interface or any program listening on UDP |
+| `VPN subnet` | `10.9.0.0/24`. If that is in use it says so and offers the next free /24 | A private IPv4 network (inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16) from /16 to /30 that overlaps no address or route on the router and no other WireGuard interface. The router takes the first address (for example 10.9.0.1). |
+| `Send all traffic through the VPN (full) or only home network traffic (home)` | `full` | `full` or `home` (see below) |
+| `First client name` | `phone` | 1 to 40 letters, digits, spaces, `-` or `_`, not starting or ending with a space |
+| `DDNS: choose 1, 2, 3 or 4` | `4` (skip) | `1` DuckDNS, `2` Cloudflare, `3` I already have a hostname, `4` Skip |
+| `Apply?` | `Y` | `y` or `n` |
+
+**Full tunnel or home only.** With `full`, everything a client sends goes
+through the VPN to your home and out to the internet from there, as if the
+device were at home. With `home`, only traffic for your home network (the LAN)
+and the VPN subnet goes through the VPN; other internet traffic leaves
+directly from wherever the device is. In both cases the client uses the router
+as its DNS server.
+
+**DDNS** (dynamic DNS) gives your home a fixed name, such as
+`myhome.duckdns.org`, that is updated whenever your internet provider changes
+your public IP address. Clients connect to the name, so they keep working after
+the address changes. Depending on the choice, more questions follow:
+
+| Choice | Questions |
+|---|---|
+| 1 DuckDNS | `DuckDNS subdomain (the part before .duckdns.org)` (lowercase letters, digits and `-`), then `DuckDNS token` (hex digits and `-`). See [DuckDNS](#duckdns). |
+| 2 Cloudflare | `Cloudflare hostname, such as vpn.example.com`, then `Cloudflare zone` (default: the last two parts of the hostname, such as `example.com`), then `Cloudflare API token` (letters, digits, `-` and `_`). See [Cloudflare prerequisites](#cloudflare-prerequisites). |
+| 3 I already have a hostname | `Your hostname, such as vpn.example.com`. Nothing is installed or updated for it; clients are simply given this name. |
+| 4 Skip | See below. |
+
+DDNS hostnames must be lowercase. Hostnames and tokens are limited to the
+characters listed, which keeps quotes and shell syntax out of the DDNS
+settings (the Cloudflare update script passes them through the shell);
+anything else is refused before it is saved.
+
+**The address clients connect to.** With a DDNS name or your own hostname,
+clients connect to that name. If you skip DDNS:
+
+- If the router's WAN address is public, clients connect to it (or to the name
+  of a DDNS service you already had enabled on the router). Nothing is asked,
+  unless an earlier run stored an address, which is then offered again under
+  `Address clients connect to`.
+- If the WAN address is private or in the CGNAT range, or the WAN has no IPv4
+  address, the script asks
+  `Look up your public IP address at https://checkip.amazonaws.com/? [Y/n]`.
+  It then asks `Address clients connect to`, offering the address it found.
+  You can type a public IPv4 address or a hostname, optionally followed by
+  `:port`, instead.
+
+**Summary.** Before `Apply?`, the script lists every change it is about to
+make: the backup, the packages to install, the interface, port and address,
+the client, the address clients connect to, the DDNS setting, the firewall
+zone and rule, the LuCI page and the state file. It also lists any WireGuard
+interfaces it found and will leave untouched.
+
+## What it changes on the router
+
+It looks for existing WireGuard interfaces first. Any it did not create
+itself are listed and never modified: it picks a name, port and subnet that
+none of them use.
+
+**Packages.** Only those not already installed:
+`luci-proto-wireguard`, `wireguard-tools` and `qrencode`, plus `luci-app-ddns`
+for DuckDNS, or `luci-app-ddns` and `ddns-scripts-cloudflare` for Cloudflare.
+The package manager (`apk` on 25.12, `opkg` on 24.10) also installs their
+dependencies. The names the script installed are recorded so that uninstall
+can offer to remove them.
+
+**`/etc/config/network`**
+
+| Section | Option | Value |
+|---|---|---|
+| `wg0` (type `interface`; `wg1`, `wg2`... if the name is taken) | `proto` | `wireguard` |
+| | `private_key` | The server's private key, generated on the router |
+| | `listen_port` | The port you chose |
+| | `addresses` | The router's VPN address, such as `10.9.0.1/24` |
+| | `client_home_only` | `0` for full tunnel, `1` for home only |
+| | `client_dns` | The router's LAN address (only if not already set) |
+| | `client_endpoint` | The DDNS name, your hostname, or the address you typed. Not set (and removed if present) when clients use the router's public WAN address, or a DDNS name that was already set up on the router, so the LuCI page keeps following it. |
+| An unnamed section of type `wireguard_wg0` (the first client) | `description` | The client name |
+| | `public_key`, `private_key` | The client's keys, generated on the router |
+| | `allowed_ips` | The client's address, such as `10.9.0.2/32` |
+
+The `client_*` options are read by the LuCI page, not by WireGuard. The
+client's private key is stored on the router so that the page can show its QR
+code again later.
+
+**`/etc/config/firewall`**
+
+| Section | Type | Options |
+|---|---|---|
+| `wgi_zone` | `zone` | `name` `vpn` (or `wgvpn` if a zone named `vpn` already exists), `input` `ACCEPT`, `output` `ACCEPT`, `forward` `REJECT`, `network` `wg0` |
+| `wgi_fwd_lan` | `forwarding` | `src` the VPN zone, `dest` the zone holding your LAN |
+| `wgi_fwd_wan` | `forwarding` | `src` the VPN zone, `dest` the zone holding your WAN |
+| `wgi_rule` | `rule` | `name` `Allow-WireGuard`, `src` the WAN zone, `proto` `udp`, `dest_port` your port, `target` `ACCEPT` |
+
+The LAN and WAN zones are found by the networks they contain, not by name.
+`input ACCEPT` means VPN clients can reach the router itself, including LuCI
+and SSH. Both forwardings are added whichever traffic mode you chose, so the
+per-client "All traffic / Home network only" setting in LuCI keeps working.
+
+**`/etc/config/ddns`** (DuckDNS or Cloudflare only; the file is created if
+missing). One section, `wgi_ddns` (type `service`). The stock example sections
+are left alone.
+
+| Option | DuckDNS | Cloudflare |
+|---|---|---|
+| `enabled` | `1` | `1` |
+| `service_name` | `duckdns.org` | `cloudflare.com-v4` |
+| `username` | not set | `Bearer` |
+| `password` | your token | your API token |
+| `domain` | the subdomain, such as `myhome` | `host@zone`, such as `vpn@example.com` (`@example.com` for the zone itself) |
+| `lookup_host` | `myhome.duckdns.org` | `vpn.example.com` |
+| `use_https` | `1` | `1` |
+| `interface` | the WAN interface, normally `wan` | the WAN interface, normally `wan` |
+| `ip_source`, `ip_network` | `network` and the WAN interface when the WAN address is public | same |
+| `ip_source`, `ip_url` | `web` and `https://checkip.amazonaws.com/` when it is not | same |
+
+The DDNS service is enabled at boot (`/etc/init.d/ddns enable`) and started.
+
+**`/etc/config/wg_installer`** (new). The script's own record, section `main`
+(type `installer`): `iface` (the interface name), `backup` (the snapshot from
+before the first install), a list `packages` (what it installed) and `ddns`
+(`duckdns`, `cloudflare` or `hostname`). A second run, rollback and uninstall
+read it.
+
+**Files**
+
+| Path | What |
+|---|---|
+| `/etc/wg-installer/backups/config-YYYYmmdd-HHMMSS.tar.gz` | A copy of all of `/etc/config`, taken each time you apply setup, roll back or uninstall, before anything changes. The newest 5 are kept, plus the snapshot from before the first install. The folders are mode 700 and the files mode 600. **The backups contain the VPN's private keys and any DDNS token.** |
+| `/www/luci-static/resources/view/wg-clients.js` | The LuCI page |
+| `/usr/share/luci/menu.d/luci-app-wg-clients.json` | Its menu entry |
+| `/usr/share/rpcd/acl.d/luci-app-wg-clients.json` | Its permissions |
+| `/lib/upgrade/keep.d/luci-app-wg-clients` | Keeps the three files above across firmware upgrades that keep settings |
+| `/tmp/wg-install.log` | The log, mode 600. It is in RAM and lost on reboot. |
+
+**Services.** The network is reloaded, or restarted if WireGuard support was
+only just installed (a remote session may pause for a moment). The firewall is
+reloaded, LuCI's caches in `/tmp` are cleared and `rpcd` is reloaded. The
+script then waits up to 60 seconds for the interface to come up listening on
+your port.
+
+If anything fails after the backup is taken, the script puts the settings
+files back from that backup, reloads the network and firewall, and says so.
+Packages it already installed stay installed.
+
+## Running it again, rollback and uninstall
+
+When the script finds its own earlier install, it asks:
+
+    WireGuard was set up here by this installer (interface wg0).
+      1) Run setup again (keeps keys and clients)
+      2) Roll back to the settings from before the first install
+      3) Uninstall
+      4) Quit
+
+You can also go straight to rollback or uninstall:
+
+    sh /tmp/wg.sh rollback
+    sh /tmp/wg.sh uninstall
+
+**Run setup again** asks the same questions, with your current answers as
+defaults. The VPN subnet is kept and not asked, because existing clients use
+it. The server keys and every client are kept; pressing Enter at the client
+name keeps your existing first client, and typing a new name adds another
+client. Settings that are already right are not rewritten. A DDNS token is
+never shown; Enter keeps the stored one. If you change the port or the address
+clients connect to, the summary warns that existing clients stop working until
+they scan a new QR code. The LuCI page is installed again and the QR code is
+shown again.
+
+Rollback and uninstall differ in what they leave behind:
+
+| | Rollback | Uninstall |
+|---|---|---|
+| Settings files | Every file in `/etc/config` that existed before the first install is put back exactly as it was then. **Other changes you made to those files since (Wi-Fi, LAN, port forwards...) are undone too.** | Only the installer's own sections are removed; everything else you changed since stays. |
+| Installer's additions | Gone, because the files are put back: the interface, its clients and the firewall sections. `wg_installer` is deleted, and `wgi_ddns` is removed from `/etc/config/ddns` if that file did not exist before. | The interface and all of its clients (including ones added in LuCI), the four firewall sections, `wgi_ddns` and `wg_installer` are deleted. |
+| Settings files of packages installed since (such as `/etc/config/ddns`) | Kept | Kept |
+| Packages | Kept. Remove them by hand if you want to (the names are under [What it changes on the router](#what-it-changes-on-the-router)). | You are asked whether to remove the ones the installer added (`apk del`, or `opkg remove --autoremove`). Not offered while other WireGuard interfaces exist, or while another enabled DDNS setting needs the DDNS packages. |
+| LuCI page | Removed | Removed |
+| Backups | Kept, plus a new one from just before the rollback | Kept, plus a new one from just before the uninstall |
+| Afterwards | Reboot the router so every restored setting takes effect | Nothing more to do |
+
+Neither switches off the DDNS service's start at boot that setup switched on;
+if you keep the DDNS packages and no longer want it, run
+`/etc/init.d/ddns disable`. The log in `/tmp` stays until the next reboot.
+
+Rollback needs the snapshot from before the first install. If it is missing,
+the script says so and suggests uninstall instead. Both ask for confirmation
+(default: no) before changing anything.
+
+The backups hold private keys. When you no longer need them, delete the folder:
+
+    rm -rf /etc/wg-installer
+
+## DuckDNS
+
+DuckDNS is a free DDNS service, and the one this installer recommends.
+
+1. Open https://www.duckdns.org and sign in with one of the accounts it offers.
+2. Add a subdomain: type a name, such as `myhome`, and add it. Your address is
+   then `myhome.duckdns.org`.
+3. Copy the token shown on the same page.
+4. Run the installer and choose `1` at the DDNS question. Enter the subdomain
+   (`myhome`; the full `myhome.duckdns.org` is accepted too) and paste the
+   token.
+
+Before it changes any network setting, the installer starts the updater and
+waits up to 90 seconds for DuckDNS to accept the update. It then reports one of
+three results:
+
+- `DDNS works: myhome.duckdns.org points to <your IP>.`
+- DuckDNS accepted the update, but the name does not resolve to your IP yet.
+  DNS changes can take a few minutes; the setup continues.
+- DuckDNS did not accept the update. It shows the last lines of the updater's
+  log, with the token hidden, and offers: try again (type a new token, or
+  Enter to keep it), keep these settings and continue, or skip DDNS.
+
+On a second run with unchanged DDNS answers, the check is skipped and the
+script says `DDNS settings for <name> are unchanged.`
+
+If your router's WAN address is not public (it sits behind a modem), the
+updater learns your public IP from https://checkip.amazonaws.com/ every 10
+minutes.
+
+## Cloudflare prerequisites
+
+Use this if your domain's DNS is hosted at Cloudflare. The updater only
+changes an existing record, so set these up before running the installer:
+
+1. **An A record that already exists** for the hostname clients will use, such
+   as `vpn.example.com`. Any IPv4 address will do; the updater replaces it.
+2. **Proxy status "DNS only"** (grey cloud) on that record, not "Proxied".
+   Cloudflare's proxy does not carry WireGuard traffic, and a proxied name
+   resolves to Cloudflare's addresses instead of yours.
+3. **An API token** with these two permissions, limited to that zone:
+   - Zone > Zone > Read
+   - Zone > DNS > Edit
+
+   Create it in the Cloudflare dashboard under My Profile > API Tokens, as a
+   custom token. Copy it when it is shown; Cloudflare shows it only once.
+4. **The hostname and the zone.** The zone is the domain as it appears in your
+   Cloudflare account, such as `example.com`. The installer suggests the last
+   two parts of the hostname; change it if your domain has more, such as
+   `example.co.uk`. The hostname can also be the zone itself.
+
+Then choose `2` at the DDNS question and enter the hostname, the zone and the
+token. The installer checks the update the same way as for DuckDNS, with two
+extra hints when Cloudflare refuses it:
+
+- `Cloudflare has no A record for <hostname>. Create one set to DNS only, then try again.`
+- `Cloudflare did not find the zone with this token. Check the zone and the token's Zone:Read and DNS:Edit permissions.`
+
+If the update is accepted but the name does not resolve to your IP, check that
+the record is set to DNS only.
+
+## Port forwarding and CGNAT
+
+Clients on the internet must be able to reach your router on the WireGuard
+port over UDP. The installer looks at the router's WAN address and tells you
+which case you are in.
+
+**The WAN address is private** (10.x.x.x, 172.16.x.x to 172.31.x.x, or
+192.168.x.x). Your OpenWrt router sits behind another router or modem, which
+holds the public address. On that modem:
+
+1. Forward **UDP** port **51820** (or the port you chose) to the OpenWrt
+   router's WAN address. The installer prints both, for example:
+   `On that modem, forward UDP port 51820 to 192.168.0.2`.
+   Use the same port number outside and inside if you can.
+2. Make sure the modem always gives the OpenWrt router that address, for
+   example with a DHCP reservation. If the address changes, the forward stops
+   working.
+
+If your modem has a bridge or IP passthrough mode, using it gives the OpenWrt
+router the public address directly, and no forward is needed.
+
+If you can only forward a different outside port, add it to the address
+clients connect to, such as `myhome.duckdns.org:51999`, under Client settings
+in LuCI (or at the `Address clients connect to` question when you skip DDNS).
+
+Also check the modem's own WAN or internet address in its admin page. If it is
+in 100.64.0.0 to 100.127.255.255, or differs from the public IP the installer
+looked up (if you let it), the modem itself is behind CGNAT and the forward
+will not help; read on.
+
+**The WAN address is in 100.64.0.0/10** (100.64.x.x to 100.127.x.x). This is
+CGNAT (carrier-grade NAT): your internet provider shares one public IPv4
+address among many customers, so nobody can open a port on it for you, and
+port forwarding cannot work. Your options:
+
+- **Ask your provider for a public IPv4 address.** Some providers do this on
+  request, some charge for it (sometimes sold as a "static IP"). This is the
+  simplest fix; afterwards, run the installer again.
+- **Use IPv6**, if your provider gives you IPv6 and the networks your devices
+  connect from have it too. The installer does not set this up and it is
+  untested here: the address clients connect to would have to be an IPv6
+  address or a hostname with an AAAA record, entered under Client settings in
+  LuCI.
+- **Use a relay**: a machine with a public address, such as a small rented
+  server, or a service built for reaching devices behind NAT. This is outside
+  what this installer does.
+
+**The WAN has no IPv4 address.** The installer says so and continues, but
+clients may not be able to connect. Check that the WAN is connected; if your
+connection is IPv6 only, the CGNAT options above apply.
+
+## Managing clients in LuCI
+
+After installing, log out of LuCI and log back in, then open
+**VPN > WireGuard Clients**:
+
+<img src="docs/screenshots/luci-menu.png" alt="The LuCI menu bar with VPN open, showing the WireGuard Clients entry" width="682">
+
+The page (pictured at the top of this README) lists every WireGuard interface
+on the router and its clients:
+
+- **Client**: the name, with a dot that is green while the client is
+  connected. A connected client sends a keepalive every 25 seconds, so the dot
+  turns grey about a minute after it disconnects. For its first minute on the
+  page, it goes by the last handshake instead.
+- **Address**, **Last handshake** and **Down / Up** (data sent to and received
+  from the client).
+- **QR / Config** shows the QR code again and offers **Download config** (a
+  `.conf` file for the WireGuard desktop apps). It is disabled for clients
+  whose private key is not stored on the router, such as clients you created
+  elsewhere.
+- **Disable / Enable** cuts a client off without deleting it.
+- **Delete** removes a client; its config stops working.
+- **Add client** asks for a name, gives the client the next free address and
+  shows its QR code.
+- **Client settings** sets, for the configs the page generates: the public
+  address clients connect to (`client_endpoint`), the DNS server
+  (`client_dns`), and whether they send all traffic or home network traffic
+  only (`client_home_only`). These apply the next time you scan or download a
+  config; devices already set up keep their old settings.
+
+The page refuses to save while LuCI has other unsaved changes; apply or revert
+those first. It updates every 5 seconds.
+
+To remove only the page and keep the VPN, run
+`sh wg-clients-install.sh remove` with a copy of that file from this
+repository. Your clients keep working.
+
+## Troubleshooting
+
+The installer writes its messages (not the questions or the QR code), plus
+the output of the package manager and services, to
+**`/tmp/wg-install.log`**. That file is in RAM, so read it before rebooting.
+The DDNS updater's own log is **`/var/log/ddns/wgi_ddns.log`**.
+
+When something fails before `Apply?`, the script prints `Error: ...` and
+`Nothing was changed.` When it fails after, it restores the backup and prints
+`Your previous settings were restored from <backup>.` If even that fails, it
+prints the command to restore by hand:
+
+    tar -xzf /etc/wg-installer/backups/config-<date>.tar.gz -C / && reboot
+
+Messages you may see, and what to do:
+
+| Message | What to do |
+|---|---|
+| `This script asks questions, so it cannot be piped into sh.` | Use the install command exactly as shown above. |
+| `Run this as root.` | Log in as `root`. |
+| `This does not look like OpenWrt (no /etc/openwrt_release).` | The script only runs on OpenWrt. |
+| `Neither apk nor opkg was found.` | The script needs OpenWrt's package manager. |
+| `There are unsaved settings changes. ...` | Apply or revert them in LuCI (top right), or list them with `uci changes`, then run the script again. |
+| `No firewall zone contains the lan network.` (or `wan`) | The firewall has no zone for that network. Fix it under Network > Firewall, then run again. |
+| `Firewall zones named vpn and wgvpn already exist. ...` | Rename one of those zones, then run again. |
+| `Only N KB free in /overlay; the packages need about 2048 KB.` | Free space on the router (remove unused packages), then run again. |
+| `No answer (end of input).` | The input ended mid-question, for example because the SSH session closed. Nothing was changed if this happened before `Apply?`. |
+| `Installing packages failed. See /tmp/wg-install.log.` or `Package X did not install.` | Read the log. Usually the router cannot reach the package server, or is out of space. |
+| `<provider> did not accept the update.` | See [DuckDNS](#duckdns) or [Cloudflare prerequisites](#cloudflare-prerequisites). Choose `1` to retype the token, `2` to keep the settings and continue, or `3` to skip DDNS and choose another address. |
+| `... accepted the update ..., but <name> does not resolve to it yet.` | Wait a few minutes. For Cloudflare, check that the record is set to DNS only. |
+| `A client named "X" exists, but its private key is not stored on the router.` | Choose another name. |
+| `wg0 did not come up listening on UDP port N.` or `The firewall did not accept the new rules.` | The settings were restored. The log shows what the network and firewall reported. |
+| `Could not download the LuCI page.` or `... does not match the version this installer expects.` | The VPN works without the page. Run the installer again later, with the same install command, to retry. |
+| `This terminal is N columns wide and the QR code needs M.` | Widen the terminal window and run again, or open VPN > WireGuard Clients in LuCI and use QR / Config. |
+| `The snapshot from before the first install is missing, so rollback is not possible.` | Use uninstall instead. |
+| `Your router's WAN address ... is private` or `... your provider uses CGNAT` | See [Port forwarding and CGNAT](#port-forwarding-and-cgnat). |
+
+If a client never shows a handshake (in LuCI, or with `wg show` on the
+router), its traffic is not reaching the router on the WireGuard port; see
+[Port forwarding and CGNAT](#port-forwarding-and-cgnat).
+
+## What is tested and what is not
+
+- The installer's tests run in virtual machines (QEMU) with the official
+  x86-64 images of OpenWrt 24.10.8 and 25.12.7, not on router hardware.
+- **DDNS against the real DuckDNS and Cloudflare services is untested.** The
+  tests run the real OpenWrt DDNS update scripts against a local mock of the
+  two services (`tests/mock_ddns.py`), so they cover the installer's side only:
+  what it writes, how it reads the updater's results, and what it tells you.
+- Other OpenWrt releases, IPv6 endpoints and the relay setups mentioned under
+  CGNAT are untested.
+
+## Running the tests
+
+The tests run on a computer, not on the router. They need `qemu`,
+`shellcheck`, `zbar` (for `zbarimg`), `dash` and Python 3.11 or newer, plus
+`openssl` for the DDNS mock. On macOS with Homebrew:
+
+    brew install qemu shellcheck zbar
+
+Static checks and unit tests (the unit tests load the installer's functions
+without running it):
+
+    shellcheck -s sh wg-install.sh wg-clients-install.sh
+    dash tests/unit.sh
+
+On a router, with `wg-install.sh`, `wg-clients-install.sh` and `tests/` copied
+to it in the same layout, `sh tests/unit.sh` runs the same tests under BusyBox
+ash.
+
+End-to-end tests:
+
+    python3 tests/test_e2e.py
+
+These download the official OpenWrt x86-64 images for 24.10.8 and 25.12.7,
+check them against pinned SHA-256 checksums and against the `sha256sums` file
+published next to them, and keep them in `tests/.cache/`. For each release they
+start three virtual machines: the router, where the installer is typed into as
+a person would; a WireGuard client, which is configured from the QR code read
+off the router's terminal; and a host on the router's LAN. They cover a fresh
+install in both traffic modes, a second run, an existing foreign WireGuard
+interface, subnet clashes, private, CGNAT and public WAN addresses, DDNS
+against the mock, rollback, uninstall, bad input and a forced failure during
+apply.
+
+Expect long run times on Apple Silicon Macs, where the x86-64 machines run
+under software emulation: about a minute per boot.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

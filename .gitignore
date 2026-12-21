@@ -1,0 +1,3 @@
+# OpenWrt images and VM overlays downloaded by tests/qemu.py
+tests/.cache/
+__pycache__/

@@ -260,10 +260,12 @@ def make_rig(
     client: bool = False,
     wan_net: str = "10.0.2.0/24",
     mock: MockDdns | None = None,
+    page_beside: bool = True,
 ) -> Rig:
     """Boot a router (and optionally a LAN host and a client) in parallel,
-    copy the two scripts onto the router and, with a mock, point the
-    providers' names at it and trust its CA."""
+    copy the installer (and, with ``page_beside``, the page script next to
+    it) onto the router and, with a mock, point the providers' names at it
+    and trust its CA."""
     prefix = wan_net.split("/", 1)[0].rsplit(".", 1)[0]
     hport = host_udp_port()
     guestfwds: tuple[qemu.GuestFwd, ...] = ()
@@ -280,16 +282,17 @@ def make_rig(
     for vm in machines:
         vm.boot()
     rig = Rig(router, lan_vm, client_vm, hport, mock, prefix)
-    copy_scripts(router)
+    copy_scripts(router, page_beside)
     if mock is not None:
         qemu.trust_ca(router, mock.ca_cert_path.read_bytes())
         qemu.override_hosts(router, {name: f"{prefix}.100" for name in PROVIDER_HOSTS})
     return rig
 
 
-def copy_scripts(router: qemu.VM) -> None:
+def copy_scripts(router: qemu.VM, page_beside: bool = True) -> None:
     router.console.put_file((ROOT / "wg-install.sh").read_bytes(), INSTALLER)
-    router.console.put_file((ROOT / "wg-clients-install.sh").read_bytes(), PAGE_SCRIPT)
+    if page_beside:
+        router.console.put_file((ROOT / "wg-clients-install.sh").read_bytes(), PAGE_SCRIPT)
 
 
 def set_host(rig: Rig, name: str, address: str) -> None:
@@ -373,7 +376,9 @@ class Installer:
 
 def expect_exit(run: Installer, status: int, timeout: float = APPLY_TIMEOUT) -> str:
     got = run.finish(timeout)
-    check(got == status, f"installer exited {got}, expected {status}; last output:\n{tail(run.text)}")
+    if got != status:
+        log = run.con.run("grep -i -e error -e fail -e 'not permitted' /tmp/wg-install.log | tail -n 10").output
+        raise Failed(f"installer exited {got}, expected {status}; last output:\n{tail(run.text)}\nerrors in /tmp/wg-install.log:\n{log}")
     return run.text
 
 
@@ -565,14 +570,17 @@ def config_blocks(vm: qemu.VM, path: str, keep: Callable[[str], bool]) -> str:
     """The ``config ...`` blocks of a UCI file whose header line ``keep``
     accepts, exactly as stored (for byte comparisons)."""
     text = vm.console.ok(f"cat {shlex.quote(path)}")
-    out: list[str] = []
+    blocks: list[list[str]] = []
     taking = False
     for line in text.split("\n"):
         if line.startswith("config "):
             taking = keep(line)
+            if taking:
+                blocks.append([])
         if taking:
-            out.append(line)
-    return "\n".join(out)
+            blocks[-1].append(line)
+    # The blank lines between sections belong to no section.
+    return "\n\n".join("\n".join(block).rstrip("\n") for block in blocks)
 
 
 def ddns_updater_running(vm: qemu.VM) -> bool:
@@ -580,13 +588,21 @@ def ddns_updater_running(vm: qemu.VM) -> bool:
     return bool(out.strip())
 
 
-def no_updater_left(vm: qemu.VM, when: str) -> None:
-    # Give a stopping updater a moment to exit.
-    for _ in range(10):
-        if not ddns_updater_running(vm):
-            return
+def updater_starts(vm: qemu.VM, seconds: int) -> bool:
+    for _ in range(seconds):
+        if ddns_updater_running(vm):
+            return True
         time.sleep(1)
-    raise Failed(f"a dynamic_dns_updater for wgi_ddns is still running after {when}")
+    return False
+
+
+def no_updater_left(vm: qemu.VM, when: str) -> None:
+    # A stopping updater gets time to exit, and a hotplug event time to start
+    # one again; then none may be seen for 5 s.
+    time.sleep(10)
+    for _ in range(5):
+        check(not ddns_updater_running(vm), f"a dynamic_dns_updater for wgi_ddns is running after {when}")
+        time.sleep(1)
 
 
 def iface_known(vm: qemu.VM, iface: str) -> bool:
@@ -672,7 +688,8 @@ def resolve_via(vm: qemu.VM, server: str) -> str:
 
 
 def route_dev(vm: qemu.VM, address: str) -> str:
-    out = vm.console.ok(f"ip -4 route get {address}")
+    # 25.12's iproute2 colours its output on a terminal.
+    out = qemu.strip_ansi(vm.console.ok(f"ip -4 route get {address}"))
     found = re.search(r"\bdev (\S+)", out)
     return found.group(1) if found else ""
 
@@ -789,10 +806,17 @@ def second_run(ctx: Ctx) -> None:
 
 
 def home_only(ctx: Ctx) -> None:
-    """Home only: the LAN through the tunnel, the internet not."""
+    """Home only: the LAN through the tunnel, the internet not. The page
+    script is not copied beside the installer, so it is downloaded from the
+    published repository and checked against the pinned hash."""
     with ctx.lab("main") as lab:
-        rig = make_rig(lab, lanhost=True, client=True)
+        rig = make_rig(lab, lanhost=True, client=True, page_beside=False)
+        check(rig.con.run(f"[ ! -e {PAGE_SCRIPT} ]").status == 0, "the page script is beside the installer")
         run = plain_install(rig, mode="home")
+        check_not_in(run.text, "Could not download the LuCI page.")
+        check_not_in(run.text, "does not match the version this installer expects")
+        check_in(run.text, "Done. Log out of LuCI, log back in, then open VPN > WireGuard Clients.")
+        check(page_installed(rig.router), "the downloaded LuCI page was not installed")
         decoded = check_qr(run, rig, "wg0", "phone")
         check_in(decoded, "AllowedIPs = 192.168.1.0/24, 10.9.0.0/24", "decoded QR config")
         check(uci_get(rig.router, "network.wg0.client_home_only") == "1", "client_home_only is not 1")
@@ -976,6 +1000,19 @@ def no_hostile_input_anywhere(rig: Rig, inputs: Sequence[str]) -> None:
             check(value not in blob, f"refused input {value!r} reached the provider")
 
 
+def tokens_hidden(rig: Rig, text: str, tokens: Sequence[str]) -> None:
+    """The log lines the installer shows after a rejection, and its own log,
+    never hold a token (the terminal does echo what the person typed)."""
+    start = text.find("did not accept the update")
+    check(start >= 0, "no rejection was reported")
+    shown = text[start : text.find("1) Try again", start)]
+    check("***" in shown or "Last lines of" in shown, "no log lines shown after the rejection")
+    for token in tokens:
+        check(token not in shown, "a token is visible in the log lines shown after the rejection")
+        found = rig.con.run(f"grep -qF -- {shlex.quote(token)} /tmp/wg-install.log")
+        check(found.status != 0, "a token was written to /tmp/wg-install.log")
+
+
 def duck_updates(mock: MockDdns, token: str | None = None) -> list[str]:
     """The ``ip`` of each DuckDNS update the mock accepted (with ``token``)."""
     out: list[str] = []
@@ -1018,8 +1055,7 @@ def ddns_duckdns(ctx: Ctx) -> None:
             text,
             f"DuckDNS accepted the update to {MOCK_PUBLIC_IP}, but {DUCK_HOST} does not resolve to it yet.",
         )
-        check_not_in(text, DUCK_TOKEN_BAD, "installer output (token must be hidden)")
-        check_not_in(text, DUCK_TOKEN_OK, "installer output (token must be hidden)")
+        tokens_hidden(rig, text, (DUCK_TOKEN_BAD, DUCK_TOKEN_OK))
         check_in(text, "wg0 is up and listening on UDP port 51820.")
         rejected = [
             r for r in mock.requests()
@@ -1037,7 +1073,8 @@ def ddns_duckdns(ctx: Ctx) -> None:
             check(got == value, f"ddns.wgi_ddns.{key} is {got!r}, expected {value!r}")
         check(uci_get(rig.router, "network.wg0.client_endpoint") == DUCK_HOST, "client_endpoint is not the DuckDNS name")
         check(uci_get(rig.router, "wg_installer.main.ddns") == "duckdns", "state does not record duckdns")
-        check(ddns_updater_running(rig.router), "no updater running for wgi_ddns")
+        # The network restart's hotplug restarts the updater a few seconds later.
+        check(updater_starts(rig.router, 30), "no updater running for wgi_ddns 30 s after the install")
         decoded = check_qr(run, rig, "wg0", "phone")
         check_in(decoded, f"Endpoint = {DUCK_HOST}:51820", "decoded QR config")
 
@@ -1095,7 +1132,7 @@ def ddns_cloudflare(ctx: Ctx) -> None:
         text = expect_exit(run, 0)
         check_in(text, "#cloudflare-prerequisites")
         check_in(text, "Removed the DDNS setting this installer made.")
-        check_not_in(text, CF_TOKEN_BAD, "installer output (token must be hidden)")
+        tokens_hidden(rig, text, (CF_TOKEN_BAD,))
         check(not uci_has(rig.router, "ddns.wgi_ddns"), "wgi_ddns left after skipping DDNS")
         check(not uci_has(rig.router, "wg_installer.main.ddns"), "state still records a DDNS provider")
         check(uci_get(rig.router, "network.wg0.client_endpoint") == "10.0.2.2", "client_endpoint is not the typed address")
@@ -1167,8 +1204,8 @@ def ddns_cloudflare(ctx: Ctx) -> None:
         check_in(text, f"DDNS works: {DUCK_HOST} points to {MOCK_PUBLIC_IP}.")
         check(rig.con.run("command -v curl").status == 0, "curl is not installed")
         check(duck_updates(mock, DUCK_TOKEN_OK) == [MOCK_PUBLIC_IP], "the DuckDNS update (via curl) did not arrive once")
-        agent = [r["headers"].get("user-agent", "") for r in mock.requests() if r["route"] == "duckdns.update"]
-        ctx.note(f"DuckDNS update after Cloudflare sent with user-agent {agent[-1:]}")
+        senders = [r["headers"].get("user-agent", "") for r in mock.requests() if r["route"] == "duckdns.update"]
+        ctx.note(f"DuckDNS update after Cloudflare sent with User-Agent {senders[-1:]}")
 
 
 def ddns_providers(ctx: Ctx) -> None:
@@ -1252,7 +1289,8 @@ def uninstall_keep_case(ctx: Ctx) -> None:
         text = expect_exit(run, 0)
         check_in(text, "Uninstalled.")
         check_in(text, "Removed the DDNS setting this installer made.")
-        check(stock_ddns() == stock, "the stock ddns sections changed on uninstall")
+        now_stock = stock_ddns()
+        check(now_stock == stock, f"the stock ddns sections changed on uninstall:\n--- before\n{stock}\n--- after\n{now_stock}")
         for config in configs:
             now = uci_show(rig.router, config)
             want = pre[config]
@@ -1427,6 +1465,105 @@ def forced_failure(ctx: Ctx) -> None:
         check_in(text, "wg0 is up and listening on UDP port 51820.")
 
 
+KEEP_FILE: Final = "/lib/upgrade/keep.d/wg-installer"
+
+
+def flash_stock_image(ctx: Ctx, rig: Rig, target: str) -> None:
+    """Download ``target``'s stock image inside the router, check it against
+    the pinned SHA-256 and sysupgrade to it, keeping settings; wait for the
+    reboot."""
+    con = rig.con
+    name = f"openwrt-{target}-x86-64-generic-ext4-combined.img.gz"
+    url = f"https://downloads.openwrt.org/releases/{target}/targets/x86/64/{name}"
+    con.ok(f"wget -q -O /tmp/fw.img.gz {url}", 900)
+    got = con.ok("sha256sum /tmp/fw.img.gz").split()[0]
+    check(got == qemu.IMAGE_SHA256[target], f"downloaded image has sha256 {got}, pinned {qemu.IMAGE_SHA256[target]}")
+    test = con.run("sysupgrade -T /tmp/fw.img.gz", 300)
+    check(test.status == 0, f"sysupgrade -T refused the image: {test.output}")
+    rig.router.reboot_with("sysupgrade /tmp/fw.img.gz", 900)
+    release = con.ok(". /etc/openwrt_release; echo $DISTRIB_RELEASE").strip()
+    check(release == target, f"after the upgrade the router runs {release}, expected {target}")
+
+
+def upgrade_case(ctx: Ctx, target: str) -> None:
+    with ctx.lab("main") as lab:
+        rig = make_rig(lab, client=True)
+        con = rig.con
+        client = rig.client
+        assert client is not None
+        run = plain_install(rig)
+        first_qr = check_qr(run, rig, "wg0", "phone")
+        connect(rig, first_qr)
+        ping(client, "10.9.0.1")
+        sid = peer_of(rig.router, "wg0", "phone")
+        keys = (uci_get(rig.router, "network.wg0.private_key"), uci_get(rig.router, f"network.{sid}.private_key"))
+        snapshot = uci_get(rig.router, "wg_installer.main.backup")
+        check(uci_get(rig.router, "wg_installer.main.release") == ctx.version, "the state does not record the release")
+        check(con.ok(f"cat {KEEP_FILE}") == f"/etc/wg-installer\n{KEEP_FILE}\n", "unexpected keep file contents")
+        kept = con.ok("sysupgrade -l").split()
+        for path in (*PAGE_FILES, "/etc/config/wg_installer", KEEP_FILE, snapshot):
+            check(path in kept, f"sysupgrade -l does not list {path}")
+        ctx.note("sysupgrade -l: " + " ".join(p for p in kept if "wg" in p))
+        # What Attended Sysupgrade clients send to the image builder.
+        listed = con.run("ubus call rpc-sys packagelist")
+        recorded = uci_get(rig.router, "wg_installer.main.packages").split()
+        if listed.status != 0:
+            ctx.note(f"rpc-sys packagelist: {listed.output.strip()} (no rpc-sys object on this image)")
+        else:
+            found = [p for p in recorded if f'"{p}"' in listed.output]
+            ctx.note(f"rpc-sys packagelist lists {found} of {recorded}")
+        backups = con.ok("ls /etc/wg-installer/backups").split()
+
+        flash_stock_image(ctx, rig, target)
+        check(not pkg_installed(Ctx(ctx.scenario, target, ctx.log_dir), rig.router, "wireguard-tools"),
+              "wireguard-tools survived a stock-image upgrade")
+        check(con.run("command -v wg").status != 0, "wg is still present after the upgrade")
+        sid = peer_of(rig.router, "wg0", "phone")
+        check((uci_get(rig.router, "network.wg0.private_key"), uci_get(rig.router, f"network.{sid}.private_key")) == keys,
+              "keys changed in the upgrade")
+        check(page_installed(rig.router), "the LuCI page files did not survive the upgrade")
+        check(con.ok("ls /etc/wg-installer/backups").split() == backups, "the backups did not survive the upgrade")
+        check(con.run(f"[ -f {snapshot} ] && [ -f {KEEP_FILE} ]").status == 0, "the snapshot or the keep file is gone")
+
+        copy_scripts(rig.router)
+        run = rerun_defaults(rig)
+        text = expect_exit(run, 0)
+        check_in(text, "Install packages: luci-proto-wireguard wireguard-tools qrencode")
+        check_in(text, "wg0 is up and listening on UDP port 51820.")
+        check(pkg_installed(Ctx(ctx.scenario, target, ctx.log_dir), rig.router, "wireguard-tools"), "packages were not reinstalled")
+        sid = peer_of(rig.router, "wg0", "phone")
+        check((uci_get(rig.router, "network.wg0.private_key"), uci_get(rig.router, f"network.{sid}.private_key")) == keys,
+              "keys changed on the run after the upgrade")
+        check(check_qr(run, rig, "wg0", "phone") == first_qr, "the QR config changed after the upgrade")
+        # The client still has the tunnel it was given before the upgrade.
+        ping(client, "10.9.0.1", 120)
+
+        run = Installer(rig, "rollback")
+        run.answer(r"Roll back\? \[y/N\]: ", "n")
+        text = expect_exit(run, 0, PROMPT_TIMEOUT)
+        warning = f"The snapshot was taken on OpenWrt {ctx.version}, and this router now runs {target}."
+        if target == ctx.version:
+            check_not_in(text, "The snapshot was taken on OpenWrt")
+        else:
+            check_in(text, warning)
+            check_in(text, "uninstall instead")
+        check_in(text, "Nothing was changed.")
+
+
+def firmware_upgrade(ctx: Ctx) -> None:
+    """Install, sysupgrade to the same release's stock image keeping settings,
+    then run again: packages come back, keys and the client's tunnel stay."""
+    upgrade_case(ctx, ctx.version)
+
+
+def cross_upgrade(ctx: Ctx) -> None:
+    """Install on 24.10.8, sysupgrade to the 25.12.7 stock image keeping
+    settings, then run again under apk; rollback warns about the release."""
+    if not ctx.version.startswith("24."):
+        raise Skipped("the cross-release upgrade starts from 24.10.8")
+    upgrade_case(ctx, "25.12.7")
+
+
 def unit_in_vm(ctx: Ctx) -> None:
     """tests/unit.sh under BusyBox ash in the router, files in repo layout."""
     with ctx.lab("main") as lab:
@@ -1481,7 +1618,7 @@ def describe(err: BaseException) -> str:
 SCENARIOS: Final[dict[str, tuple[str, Callable[[Ctx], None]]]] = {
     "full-tunnel": ("fresh install, full tunnel", full_tunnel),
     "second-run": ("second run", second_run),
-    "home-only": ("home only", home_only),
+    "home-only": ("home only, page from GitHub", home_only),
     "foreign-wg": ("foreign wg0", foreign_wg0),
     "subnet-clash": ("subnet clash", subnet_clash),
     "wan": ("WAN private / CGNAT / public", wan_kinds),
@@ -1489,6 +1626,8 @@ SCENARIOS: Final[dict[str, tuple[str, Callable[[Ctx], None]]]] = {
     "rollback": ("rollback and uninstall", rollback_uninstall),
     "bad-input": ("bad input, end of input, pipe", bad_input),
     "failure": ("forced failure restores backup", forced_failure),
+    "upgrade": ("firmware upgrade, same release", firmware_upgrade),
+    "upgrade-cross": ("firmware upgrade 24.10 to 25.12", cross_upgrade),
     "unit": ("tests/unit.sh under BusyBox ash", unit_in_vm),
 }
 
@@ -1515,7 +1654,7 @@ def run_one(scenario: str, version: str, log_root: Path) -> Outcome:
 
 def report(outcome: Outcome) -> None:
     title = SCENARIOS[outcome.scenario][0]
-    head = f"{outcome.status}  {outcome.scenario:<12} {title:<31} {outcome.version}  ({outcome.seconds:.0f} s)"
+    head = f"{outcome.status}  {outcome.scenario:<13} {title:<31} {outcome.version}  ({outcome.seconds:.0f} s)"
     lines = [head]
     if outcome.reason:
         first, _, rest = outcome.reason.partition("\n")
@@ -1536,7 +1675,7 @@ def summary(outcomes: Sequence[Outcome], versions: Sequence[str], seconds: float
             found = [o for o in outcomes if o.scenario == scenario and o.version == version]
             cells.append(found[0].status if found else "")
         if any(cells):
-            rows.append([f"{scenario:<12} {title}", *cells])
+            rows.append([f"{scenario:<13} {title}", *cells])
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     text = ["\n".join("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)) for row in rows)]
     counts = {s: sum(o.status == s for o in outcomes) for s in ("PASS", "FAIL", "SKIP")}
@@ -1564,7 +1703,7 @@ def main(argv: Sequence[str]) -> int:
     args = parser.parse_args(argv)
     if args.list:
         for key, (title, fn) in SCENARIOS.items():
-            print(f"{key:<12}  {title}")
+            print(f"{key:<13}  {title}")
         return 0
     versions = [v for v in qemu.RELEASES if not args.release or any(v.startswith(r) for r in args.release)]
     unknown = [s for s in args.scenario if s not in SCENARIOS]

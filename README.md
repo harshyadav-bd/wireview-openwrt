@@ -97,7 +97,8 @@ as its DNS server.
 **DDNS** (dynamic DNS) gives your home a fixed name, such as
 `myhome.duckdns.org`, that is updated whenever your internet provider changes
 your public IP address. Clients connect to the name, so they keep working after
-the address changes. Depending on the choice, more questions follow:
+the address changes, and you do not need a static IP address from your
+provider. Depending on the choice, more questions follow:
 
 | Choice | Questions |
 |---|---|
@@ -109,7 +110,9 @@ the address changes. Depending on the choice, more questions follow:
 DDNS hostnames must be lowercase. Hostnames and tokens are limited to the
 characters listed, which keeps quotes and shell syntax out of the DDNS
 settings (the Cloudflare update script passes them through the shell);
-anything else is refused before it is saved.
+anything else is refused before it is saved. A token is visible on screen
+while you type or paste it, because stock OpenWrt cannot hide typed input. The
+installer does not print it again and keeps it out of its log.
 
 **The address clients connect to.** With a DDNS name or your own hostname,
 clients connect to that name. If you skip DDNS:
@@ -198,15 +201,16 @@ The DDNS service is enabled at boot (`/etc/init.d/ddns enable`) and started.
 
 **`/etc/config/wg_installer`** (new). The script's own record, section `main`
 (type `installer`): `iface` (the interface name), `backup` (the snapshot from
-before the first install), a list `packages` (what it installed) and `ddns`
-(`duckdns`, `cloudflare` or `hostname`). A second run, rollback and uninstall
-read it.
+before the first install), `release` (the OpenWrt release that snapshot was
+taken on), a list `packages` (what it installed) and `ddns` (`duckdns`,
+`cloudflare` or `hostname`). A second run, rollback and uninstall read it.
 
 **Files**
 
 | Path | What |
 |---|---|
-| `/etc/wg-installer/backups/config-YYYYmmdd-HHMMSS.tar.gz` | A copy of all of `/etc/config`, taken each time you apply setup, roll back or uninstall, before anything changes. The newest 5 are kept, plus the snapshot from before the first install. The folders are mode 700 and the files mode 600. **The backups contain the VPN's private keys and any DDNS token.** |
+| `/etc/wg-installer/backups/config-YYYYmmdd-HHMMSS.tar.gz` | A copy of all of `/etc/config`, taken each time you apply setup, roll back or uninstall, before anything changes. The newest 5 are kept, plus the snapshot from before the first install. The folders are mode 700 and the files mode 600. They are kept through firmware upgrades. **The backups contain the VPN's private keys and any DDNS token.** |
+| `/lib/upgrade/keep.d/wg-installer` | Tells firmware upgrades that keep settings to also keep `/etc/wg-installer` and this file |
 | `/www/luci-static/resources/view/wg-clients.js` | The LuCI page |
 | `/usr/share/luci/menu.d/luci-app-wg-clients.json` | Its menu entry |
 | `/usr/share/rpcd/acl.d/luci-app-wg-clients.json` | Its permissions |
@@ -260,17 +264,55 @@ Rollback and uninstall differ in what they leave behind:
 | Backups | Kept, plus a new one from just before the rollback | Kept, plus a new one from just before the uninstall |
 | Afterwards | Reboot the router so every restored setting takes effect | Nothing more to do |
 
-Neither switches off the DDNS service's start at boot that setup switched on;
-if you keep the DDNS packages and no longer want it, run
-`/etc/init.d/ddns disable`. The log in `/tmp` stays until the next reboot.
+The DDNS packages start their service at boot for as long as they are
+installed; with `wgi_ddns` gone it has nothing of the installer's left to
+update. The log in `/tmp` stays until the next reboot.
 
 Rollback needs the snapshot from before the first install. If it is missing,
-the script says so and suggests uninstall instead. Both ask for confirmation
-(default: no) before changing anything.
+the script says so and suggests uninstall instead. If the snapshot was taken
+on a different OpenWrt release than the router runs now (see
+[Firmware upgrades](#firmware-upgrades)), rollback warns you and recommends
+uninstall. Both ask for confirmation (default: no) before changing anything.
 
-The backups hold private keys. When you no longer need them, delete the folder:
+The backups hold private keys. When you no longer need them, delete them
+together with the entry that keeps them through firmware upgrades:
 
-    rm -rf /etc/wg-installer
+    rm -rf /etc/wg-installer /lib/upgrade/keep.d/wg-installer
+
+## Firmware upgrades
+
+A firmware upgrade that keeps settings ("Keep settings" in LuCI, or
+`sysupgrade` without `-n`) keeps everything the installer set up except,
+depending on how you upgrade, the packages:
+
+| | After the upgrade |
+|---|---|
+| The VPN settings: interface, server and client keys, clients, firewall zone and rule, DDNS setting | Kept |
+| The LuCI page | Kept |
+| The backups, including the snapshot from before the first install | Kept |
+| The packages (WireGuard, `qrencode`, DDNS) | **Gone** after flashing a stock image, which contains only OpenWrt's standard packages. Kept by Attended Sysupgrade. |
+
+**After flashing a stock image**, the VPN is down until the packages are back.
+Run the [install command](#install) again, choose `1` (Run setup again) and
+press Enter at every question. It reinstalls the packages and changes nothing
+else: the keys and clients are the same, so your devices reconnect without
+scanning a new QR code.
+
+**Attended Sysupgrade** (the LuCI app, `owut` or `auc`) builds a firmware
+image that includes the packages you have installed, so the VPN should come
+back by itself. This route is untested here.
+
+**Rollback after an upgrade to a newer release.** The snapshot from before the
+first install holds settings as the older release wrote them, and releases
+store some settings differently. Rollback tells you when the snapshot comes
+from another release, for example
+`The snapshot was taken on OpenWrt 24.10.8, and this router now runs 25.12.7.`
+Use uninstall instead in that case.
+
+**If you installed only the LuCI page**, its files are kept as well. A stock
+image removes your WireGuard packages, which you reinstall the way you
+installed them; then run the page-only command again, which puts back
+`luci-proto-wireguard` if it is missing.
 
 ## DuckDNS
 
@@ -336,41 +378,75 @@ the record is set to DNS only.
 ## Port forwarding and CGNAT
 
 Clients on the internet must be able to reach your router on the WireGuard
-port over UDP. The installer looks at the router's WAN address and tells you
-which case you are in.
+port over UDP. The installer always opens that port on the OpenWrt router
+itself (the `Allow-WireGuard` firewall rule). Whether anything more is needed
+depends on what sits between the OpenWrt router and the internet; the
+installer looks at the router's WAN address and tells you which case you are
+in.
+
+**You do not need a static IP address.** On most home connections the public
+address changes from time to time, and that is fine: a DDNS name follows it,
+and clients connect to the name. That is what the DuckDNS and Cloudflare
+options in the installer are for.
 
 **The WAN address is private** (10.x.x.x, 172.16.x.x to 172.31.x.x, or
-192.168.x.x). Your OpenWrt router sits behind another router or modem, which
-holds the public address. On that modem:
+192.168.x.x). Your OpenWrt router sits behind your internet provider's router
+(the box they supplied, often called the modem), and that box holds the public
+address. There are two ways to deal with this.
+
+**Recommended: put the provider's router in bridge mode**, if it has one and it
+is not already set. Some providers call it modem mode or IP passthrough. The
+box then only passes the connection through, and the OpenWrt router gets the
+public address directly. With no second router in the way there is nothing to
+forward: the port the installer opened on the OpenWrt router is all that is
+needed, and traffic is no longer translated twice. Before you switch:
+
+- The provider's router stops routing and usually switches its own Wi-Fi off,
+  so everything must be connected through the OpenWrt router.
+- On some connections the OpenWrt router then needs your provider's login
+  details on its WAN (PPPoE). Your provider's support pages say whether yours
+  does.
+
+Do this before running the installer if you can. If you switch afterwards, run
+the installer again; it keeps your keys and clients.
+
+**If bridge mode is not an option, forward the port.** On the provider's
+router:
 
 1. Forward **UDP** port **51820** (or the port you chose) to the OpenWrt
    router's WAN address. The installer prints both, for example:
    `On that modem, forward UDP port 51820 to 192.168.0.2`.
    Use the same port number outside and inside if you can.
-2. Make sure the modem always gives the OpenWrt router that address, for
-   example with a DHCP reservation. If the address changes, the forward stops
-   working.
-
-If your modem has a bridge or IP passthrough mode, using it gives the OpenWrt
-router the public address directly, and no forward is needed.
+2. Make sure it always gives the OpenWrt router that address, for example with
+   a DHCP reservation. If the address changes, the forward stops working.
 
 If you can only forward a different outside port, add it to the address
 clients connect to, such as `myhome.duckdns.org:51999`, under Client settings
 in LuCI (or at the `Address clients connect to` question when you skip DDNS).
 
-Also check the modem's own WAN or internet address in its admin page. If it is
-in 100.64.0.0 to 100.127.255.255, or differs from the public IP the installer
-looked up (if you let it), the modem itself is behind CGNAT and the forward
-will not help; read on.
+**UPnP is not needed.** UPnP (and the similar NAT-PMP) lets any device on
+your network open ports on a router by itself. This installer does not use
+it: the WireGuard port is opened by one fixed rule, as described above. If
+nothing else at home relies on UPnP (some game consoles and apps do), turning
+it off on your provider's router is the safer setting, because it stops
+devices and programs on your network from exposing themselves to the internet
+without asking you. OpenWrt does not include UPnP unless you install it.
+
+Also check the provider router's own WAN or internet address in its admin
+page. If it is in 100.64.0.0 to 100.127.255.255, or differs from the public IP
+the installer looked up (if you let it), the provider's router is itself
+behind CGNAT, and neither bridge mode nor a forward will help; read on.
 
 **The WAN address is in 100.64.0.0/10** (100.64.x.x to 100.127.x.x). This is
 CGNAT (carrier-grade NAT): your internet provider shares one public IPv4
 address among many customers, so nobody can open a port on it for you, and
-port forwarding cannot work. Your options:
+port forwarding cannot work. A DDNS name does not help here either, because
+there is no address of your own for it to point to. Your options:
 
-- **Ask your provider for a public IPv4 address.** Some providers do this on
-  request, some charge for it (sometimes sold as a "static IP"). This is the
-  simplest fix; afterwards, run the installer again.
+- **Ask your provider to take you off CGNAT**, that is, to give you a public
+  IPv4 address of your own. An ordinary one that changes is enough; you do not
+  need to pay for a static IP. Some providers do this on request. Afterwards,
+  run the installer again.
 - **Use IPv6**, if your provider gives you IPv6 and the networks your devices
   connect from have it too. The installer does not set this up and it is
   untested here: the address clients connect to would have to be an IPv6
@@ -448,14 +524,15 @@ Messages you may see, and what to do:
 | `Firewall zones named vpn and wgvpn already exist. ...` | Rename one of those zones, then run again. |
 | `Only N KB free in /overlay; the packages need about 2048 KB.` | Free space on the router (remove unused packages), then run again. |
 | `No answer (end of input).` | The input ended mid-question, for example because the SSH session closed. Nothing was changed if this happened before `Apply?`. |
-| `Installing packages failed. See /tmp/wg-install.log.` or `Package X did not install.` | Read the log. Usually the router cannot reach the package server, or is out of space. |
+| `Installing packages failed. See /tmp/wg-install.log.` or `Package X did not install.` | The settings were restored. Read the log: usually the router could not reach the package server, or is out of space. A failed download is often temporary, so run the installer again. |
 | `<provider> did not accept the update.` | See [DuckDNS](#duckdns) or [Cloudflare prerequisites](#cloudflare-prerequisites). Choose `1` to retype the token, `2` to keep the settings and continue, or `3` to skip DDNS and choose another address. |
 | `... accepted the update ..., but <name> does not resolve to it yet.` | Wait a few minutes. For Cloudflare, check that the record is set to DNS only. |
 | `A client named "X" exists, but its private key is not stored on the router.` | Choose another name. |
-| `wg0 did not come up listening on UDP port N.` or `The firewall did not accept the new rules.` | The settings were restored. The log shows what the network and firewall reported. |
+| `wg0 did not come up listening on UDP port N. Another program may be using that port.` or `The firewall did not accept the new rules.` | The settings were restored. Run again and choose another port, or see in the log what the network and firewall reported. |
 | `Could not download the LuCI page.` or `... does not match the version this installer expects.` | The VPN works without the page. Run the installer again later, with the same install command, to retry. |
-| `This terminal is N columns wide and the QR code needs M.` | Widen the terminal window and run again, or open VPN > WireGuard Clients in LuCI and use QR / Config. |
+| `The QR code needs a terminal at least N columns wide.` or `This terminal is N columns wide and the QR code needs M.` | If the code looks broken, widen the terminal window and run again, or open VPN > WireGuard Clients in LuCI and use QR / Config. A stock router cannot measure the terminal, so the first message is printed every time. |
 | `The snapshot from before the first install is missing, so rollback is not possible.` | Use uninstall instead. |
+| `The snapshot was taken on OpenWrt X, and this router now runs Y.` or `The snapshot does not record which OpenWrt release it was taken on ...` | The firmware was upgraded since the first install, or may have been. Answer `n` and use uninstall instead. See [Firmware upgrades](#firmware-upgrades). |
 | `Your router's WAN address ... is private` or `... your provider uses CGNAT` | See [Port forwarding and CGNAT](#port-forwarding-and-cgnat). |
 
 If a client never shows a handshake (in LuCI, or with `wg show` on the
@@ -464,14 +541,35 @@ router), its traffic is not reaching the router on the WireGuard port; see
 
 ## What is tested and what is not
 
-- The installer's tests run in virtual machines (QEMU) with the official
-  x86-64 images of OpenWrt 24.10.8 and 25.12.7, not on router hardware.
-- **DDNS against the real DuckDNS and Cloudflare services is untested.** The
-  tests run the real OpenWrt DDNS update scripts against a local mock of the
-  two services (`tests/mock_ddns.py`), so they cover the installer's side only:
-  what it writes, how it reads the updater's results, and what it tells you.
-- Other OpenWrt releases, IPv6 endpoints and the relay setups mentioned under
-  CGNAT are untested.
+The end-to-end tests run the installer in virtual machines (QEMU) with the
+official x86-64 images of OpenWrt 24.10.8 and 25.12.7. A WireGuard client in a
+second virtual machine connects with the config decoded from the QR code on
+the router's terminal.
+
+Tested on both releases:
+
+- A fresh install with all traffic through the VPN and with home network
+  traffic only; a second run; rollback and uninstall.
+- An existing WireGuard interface from elsewhere, which is left untouched.
+- Subnet clashes; private, CGNAT and public WAN addresses.
+- Bad input, input ending mid-question, and the script piped into `sh`.
+- A failure forced in the middle of applying, after which the backup is
+  restored.
+- Downloading the LuCI page from this repository and checking its hash.
+- A real firmware upgrade with a stock image of the same release, and from
+  24.10.8 to 25.12.7, followed by running the installer again.
+
+Not tested:
+
+- **DDNS against the real DuckDNS and Cloudflare services.** The tests run the
+  real OpenWrt DDNS update scripts against a local mock of the two services
+  (`tests/mock_ddns.py`), so they cover the installer's side only: what it
+  writes, how it reads the updater's results, and what it tells you.
+- **Router hardware and real internet connections.** Everything ran on
+  emulated x86-64 machines, so port forwarding on a real modem, bridge mode and
+  CGNAT at a real provider are described from how they work, not from a test.
+- Attended Sysupgrade, other OpenWrt releases, IPv6 endpoints and the relay
+  setups mentioned under CGNAT.
 
 ## Running the tests
 
@@ -495,19 +593,25 @@ End-to-end tests:
 
     python3 tests/test_e2e.py
 
-These download the official OpenWrt x86-64 images for 24.10.8 and 25.12.7,
-check them against pinned SHA-256 checksums and against the `sha256sums` file
-published next to them, and keep them in `tests/.cache/`. For each release they
-start three virtual machines: the router, where the installer is typed into as
-a person would; a WireGuard client, which is configured from the QR code read
-off the router's terminal; and a host on the router's LAN. They cover a fresh
-install in both traffic modes, a second run, an existing foreign WireGuard
-interface, subnet clashes, private, CGNAT and public WAN addresses, DDNS
-against the mock, rollback, uninstall, bad input and a forced failure during
-apply.
+The first run downloads the official OpenWrt x86-64 images for 24.10.8 and
+25.12.7, checks them against pinned SHA-256 checksums and against the
+`sha256sums` file published next to them, and keeps them in `tests/.cache/`.
+Each scenario starts its own virtual machines: the router, where the installer
+is typed into as a person would; where needed a WireGuard client and a host on
+the router's LAN. The routers download real packages from OpenWrt's servers,
+and the upgrade scenarios download firmware images, so the tests need internet
+access, and a failed download fails the scenario.
 
-Expect long run times on Apple Silicon Macs, where the x86-64 machines run
-under software emulation: about a minute per boot.
+Useful options:
+
+    python3 tests/test_e2e.py --list                 # the scenarios
+    python3 tests/test_e2e.py -s rollback -r 24.10   # one scenario, one release
+    python3 tests/test_e2e.py -j 4                   # four scenarios at a time (default 6)
+
+A virtual router boots in about 20 seconds on an Apple Silicon Mac, where the
+x86-64 machines run under software emulation, and a full run takes 10 to 15
+minutes. Keep the computer awake for the duration; on macOS, start the run
+with `caffeinate -i` in front.
 
 ## License
 

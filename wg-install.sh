@@ -17,6 +17,9 @@ PUBLIC_IP_URL=https://checkip.amazonaws.com/
 
 STATE=/etc/config/wg_installer
 BACKUP_DIR=/etc/wg-installer/backups
+# sysupgrade keeps the files listed here. The list names itself too, or it would
+# be gone after the first upgrade and the backups with the next one.
+KEEP_FILE=/lib/upgrade/keep.d/wg-installer
 LOG=/tmp/wg-install.log
 # Dependents first, so packages can be removed one by one in this order.
 PACKAGES="luci-proto-wireguard wireguard-tools qrencode"
@@ -485,7 +488,8 @@ has_pending_changes() {
 
 make_backup() {
 	local f
-	mkdir -p "$BACKUP_DIR" && chmod 700 "${BACKUP_DIR%/*}" "$BACKUP_DIR" || return 1
+	mkdir -p "$BACKUP_DIR" "${KEEP_FILE%/*}" && chmod 700 "${BACKUP_DIR%/*}" "$BACKUP_DIR" || return 1
+	printf '%s\n' "${BACKUP_DIR%/*}" "$KEEP_FILE" >"$KEEP_FILE" || return 1
 	f="$BACKUP_DIR/config-$(date +%Y%m%d-%H%M%S).tar.gz"
 	if ! (umask 077 && tar -czf "$f" -C / etc/config) >>"$LOG" 2>&1; then
 		rm -f "$f"
@@ -550,6 +554,7 @@ reload_services() {
 	run_logged /etc/init.d/firewall reload
 	rc=$?
 	ddns_service start
+	stop_stray_updater
 	return $rc
 }
 
@@ -558,6 +563,18 @@ ddns_service() {
 	[ -x /etc/init.d/ddns ] || return 0
 	[ "$1" = stop ] || /etc/init.d/ddns enabled || return 0
 	run_logged /etc/init.d/ddns "$1"
+	return 0
+}
+
+# On 24.10 "ddns stop" sees only the sections in the config. A late hotplug event
+# from an earlier network restart can start the wgi_ddns updater just before the
+# section is deleted; that updater would run on, so it is stopped here.
+stop_stray_updater() {
+	local pid
+	uci -q get ddns.wgi_ddns >/dev/null && return 0
+	pid=$(cat /var/run/ddns/wgi_ddns.pid 2>/dev/null) || return 0
+	case $pid in '' | *[!0-9]*) return 0 ;; esac
+	grep -q wgi_ddns "/proc/$pid/cmdline" 2>/dev/null && kill "$pid" 2>/dev/null
 	return 0
 }
 
@@ -586,9 +603,14 @@ preflight() {
 	has_pending_changes && fail "There are unsaved settings changes. Apply or revert them in LuCI (top right), or see them with 'uci changes', then run this again."
 }
 
+# The running release, such as 24.10.8.
+openwrt_release() {
+	sed -n "s/^DISTRIB_RELEASE='\(.*\)'\$/\1/p" /etc/openwrt_release
+}
+
 check_release() {
 	local release
-	release=$(sed -n "s/^DISTRIB_RELEASE='\(.*\)'\$/\1/p" /etc/openwrt_release)
+	release=$(openwrt_release)
 	case $release in
 	24.10.* | 25.12.*) ;;
 	*)
@@ -1151,7 +1173,11 @@ stage_state() {
 	[ -f "$STATE" ] || true >"$STATE" || fail "Could not create $STATE."
 	ensure_section wg_installer main installer
 	uci_set wg_installer.main.iface "$IF"
-	[ -n "$(uci -q get wg_installer.main.backup)" ] || uci_set wg_installer.main.backup "$BACKUP"
+	# The snapshot from before the first install, and the release it was taken on.
+	if [ -z "$(uci -q get wg_installer.main.backup)" ]; then
+		uci_set wg_installer.main.backup "$BACKUP"
+		uci_set wg_installer.main.release "$(openwrt_release)"
+	fi
 	# shellcheck disable=SC2046 # a list
 	[ -z "$ADDED_PKGS" ] ||
 		uci_list wg_installer.main.packages $(merge_words "$(uci -q get wg_installer.main.packages) $ADDED_PKGS")
@@ -1202,6 +1228,7 @@ remove_ddns_section() {
 	u delete ddns.wgi_ddns
 	u commit ddns
 	ddns_service start
+	stop_stray_updater
 	say "Removed the DDNS setting this installer made."
 }
 
@@ -1312,11 +1339,17 @@ setup_ddns() {
 	done
 }
 
+# When another program holds the port, netifd still reports the interface up and
+# "wg show" still prints the port, but the kernel leaves the device down, so its
+# IFF_UP flag (bit 0 of /sys/class/net/<if>/flags) is checked too.
 wait_listening() {
-	local i=0
+	local i=0 flags
 	while [ "$i" -lt 60 ]; do
+		flags=$(cat "/sys/class/net/$IF/flags" 2>/dev/null)
+		case $flags in 0x[0-9a-fA-F]*) ;; *) flags=0 ;; esac
 		[ "$(ubus call "network.interface.$IF" status 2>/dev/null | jsonfilter -e '@.up')" = true ] &&
-			[ "$(wg show "$IF" listen-port 2>/dev/null)" = "$PORT" ] && return 0
+			[ "$(wg show "$IF" listen-port 2>/dev/null)" = "$PORT" ] &&
+			[ $((flags & 1)) = 1 ] && return 0
 		sleep 1
 		i=$((i + 1))
 	done
@@ -1332,7 +1365,7 @@ start_vpn() {
 		run_logged /etc/init.d/network restart
 	fi
 	run_logged /etc/init.d/firewall reload || fail "The firewall did not accept the new rules."
-	wait_listening || fail "$IF did not come up listening on UDP port $PORT."
+	wait_listening || fail "$IF did not come up listening on UDP port $PORT. Another program may be using that port."
 	say "$IF is up and listening on UDP port $PORT."
 }
 
@@ -1492,12 +1525,20 @@ do_setup() {
 }
 
 do_rollback() {
-	local snapshot
+	local snapshot taken now
 	snapshot=$(uci -q get wg_installer.main.backup)
 	[ -f "$snapshot" ] || fail "The snapshot from before the first install is missing, so rollback is not possible. Uninstall instead."
 	say "Rollback puts every settings file back as it was in $snapshot, taken before the first install,"
 	say "and removes this installer's own settings and the LuCI page. Other changes made to those files since are undone too;"
 	say "settings files of packages installed since then are kept."
+	# Snapshots survive firmware upgrades, and 24.10 and 25.12 store some settings differently.
+	taken=$(uci -q get wg_installer.main.release)
+	now=$(openwrt_release)
+	if [ -z "$taken" ]; then
+		say "The snapshot does not record which OpenWrt release it was taken on, so this cannot tell whether it suits OpenWrt $now. If the firmware was upgraded to another release since, uninstall instead."
+	elif [ "${taken%.*}" != "${now%.*}" ]; then
+		say "The snapshot was taken on OpenWrt $taken, and this router now runs $now. Settings saved by another release may not work on this one: uninstall instead."
+	fi
 	confirm "Roll back?" N || unchanged
 	begin_changes
 	restore_backup "$snapshot" || fail "Could not restore $snapshot."
@@ -1550,16 +1591,20 @@ do_uninstall() {
 	reload_services || fail "The firewall did not reload."
 	end_changes
 	if [ "$remove_pkgs" = 1 ]; then
+		# Judged by what is left, not by the exit status: opkg exits 255 after
+		# removing a package and its orphans when one dependency (kmod-wireguard) stays.
 		for p in $pkgs; do
 			if [ "$PKG" = apk ]; then
 				run_logged apk del "$p"
 			else
 				run_logged opkg remove --autoremove "$p"
-			fi || say "Could not remove package $p. See $LOG."
+			fi
+			! pkg_installed "$p" || say "Could not remove package $p. See $LOG."
 		done
 	fi
 	say "Uninstalled. The settings from before uninstalling are saved in $BACKUP."
-	say "The backups in $BACKUP_DIR hold private keys; delete that folder if you no longer need them."
+	say "The backups in $BACKUP_DIR hold private keys and are kept through firmware upgrades."
+	say "If you no longer need them, delete them with: rm -rf ${BACKUP_DIR%/*} $KEEP_FILE"
 }
 
 main() {

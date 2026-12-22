@@ -723,8 +723,13 @@ class VM:
     def reboot(self, timeout: float = BOOT_TIMEOUT) -> None:
         """``reboot`` the guest (same QEMU process, same overlay, so changes
         persist) and wait as ``boot`` does."""
+        self.reboot_with("reboot", timeout)
+
+    def reboot_with(self, command: str, timeout: float = BOOT_TIMEOUT) -> None:
+        """Type ``command``, which ends in a reboot (``reboot``,
+        ``sysupgrade``...), at the prompt and wait as ``boot`` does."""
         self.console.skip()
-        self.console.sendline("reboot")
+        self.console.sendline(command)
         self.boot(timeout)
 
     def shutdown(self, timeout: float = 120.0) -> None:

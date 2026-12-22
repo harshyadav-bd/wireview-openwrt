@@ -11,7 +11,7 @@
 RAW_BASE=https://raw.githubusercontent.com/harshyadav-bd/wireview-openwrt/main
 REPO_URL=https://github.com/harshyadav-bd/wireview-openwrt
 # SHA-256 of wg-clients-install.sh; tests/unit.sh checks that it is current.
-WGC_SHA256=ca3d6efd939efe1aebf724349ea65d0673dd222eadf48203abb46c33e11156b2
+WGC_SHA256=3d5f2fb893fd3d4f3383e7f0738a0c4cc6b72ada25c0619c63073674444621c1
 # Answers with the caller's IPv4 address as plain text.
 PUBLIC_IP_URL=https://checkip.amazonaws.com/
 
@@ -1043,6 +1043,8 @@ ask_own_hostname() {
 	local def=""
 	DDNS_KIND=hostname
 	[ "$DDNS_PREV" = hostname ] && def=$(uci -q get "network.$IF.client_endpoint")
+	# Without a port added under Client settings; choose_endpoint keeps that.
+	def=${def%:*}
 	valid_hostname "$def" || def=
 	ask_valid "Your hostname, such as vpn.example.com" "$def" valid_hostname "Enter a lowercase hostname such as vpn.example.com."
 	DDNS_HOST=$ANSWER
@@ -1062,7 +1064,11 @@ choose_endpoint() {
 	# A DDNS or typed hostname is what clients connect to.
 	if [ -n "$DDNS_KIND" ]; then
 		ENDPOINT=$DDNS_HOST
-		CLIENT_ENDPOINT=$DDNS_HOST
+		# A port added to the same name under Client settings is kept.
+		case $STORED_ENDPOINT in
+		"$DDNS_HOST":*) valid_endpoint "$STORED_ENDPOINT" && ENDPOINT=$STORED_ENDPOINT ;;
+		esac
+		CLIENT_ENDPOINT=$ENDPOINT
 		if [ "$DDNS_KIND" != hostname ] && [ "$WAN_CLASS" != public ]; then
 			say "The WAN address is not public, so the DDNS updater will ask $PUBLIC_IP_URL for your public IP every 10 minutes."
 		fi
@@ -1123,9 +1129,6 @@ print_summary() {
 	elif [ -z "$EXTRA_IPS" ] && [ -n "$OLD_EXTRA_IPS" ]; then
 		say "  - Client profiles no longer list $OLD_EXTRA_IPS"
 	fi
-	if [ "$EXISTING" = 1 ] && [ "$EXTRA_IPS" != "$OLD_EXTRA_IPS" ] && [ -n "$(peer_sections "$IF")" ]; then
-		say "  - Note: devices already set up keep working, and need a new QR code to get this change"
-	fi
 	case $DDNS_KIND in
 	duckdns) say "  - DDNS: DuckDNS keeps $DDNS_HOST pointing at your public IP (checked before any network change)" ;;
 	cloudflare) say "  - DDNS: Cloudflare keeps $DDNS_HOST pointing at your public IP (checked before any network change)" ;;
@@ -1134,6 +1137,8 @@ print_summary() {
 	if [ "$EXISTING" = 1 ] && [ -n "$(peer_sections "$IF")" ] &&
 		{ [ "$PORT" != "$OLD_PORT" ] || [ "$ENDPOINT" != "$OLD_ENDPOINT" ]; }; then
 		say "  - Note: existing clients stop working until they scan a new QR code, because the port or address changes"
+	elif [ "$EXISTING" = 1 ] && [ "$EXTRA_IPS" != "$OLD_EXTRA_IPS" ] && [ -n "$(peer_sections "$IF")" ]; then
+		say "  - Note: devices already set up keep working, and need a new QR code to get this change"
 	fi
 	say "  - Firewall: zone $ZONE forwarding to $LAN_ZONE and $WAN_ZONE; rule Allow-WireGuard opens UDP $PORT from $WAN_ZONE"
 	say "  - Install the LuCI page VPN > WireGuard Clients"
@@ -1178,8 +1183,10 @@ public_key_of() {
 	printf '%s\n' "$1" | wg pubkey
 }
 
+# Sets NEW_CLIENT_PUB to the public key of a client added now, empty otherwise.
 stage_client() {
 	local pub
+	NEW_CLIENT_PUB=
 	if [ -n "$CLIENT_SID" ]; then
 		CLIENT_PRIV=$(uci -q get "network.$CLIENT_SID.private_key")
 		return
@@ -1193,6 +1200,7 @@ stage_client() {
 	u set "network.$CLIENT_SID.public_key=$pub"
 	u set "network.$CLIENT_SID.private_key=$CLIENT_PRIV"
 	u add_list "network.$CLIENT_SID.allowed_ips=$CLIENT_ADDR"
+	NEW_CLIENT_PUB=$pub
 }
 
 stage_network() {
@@ -1439,6 +1447,12 @@ start_vpn() {
 	fi
 	run_logged /etc/init.d/firewall reload || fail "The firewall did not accept the new rules."
 	wait_listening || fail "$IF did not come up listening on UDP port $PORT. Another program may be using that port."
+	# A reload does not hand a new client to an interface that is already up, and
+	# restarting the interface would drop every other client for a moment.
+	if [ -n "$NEW_CLIENT_PUB" ]; then
+		run_logged wg set "$IF" peer "$NEW_CLIENT_PUB" allowed-ips "$CLIENT_ADDR" ||
+			fail "$IF did not accept the new client."
+	fi
 	say "$IF is up and listening on UDP port $PORT."
 }
 
@@ -1651,9 +1665,11 @@ do_rollback() {
 	confirm "Roll back?" N || unchanged
 	begin_changes
 	restore_backup "$snapshot" || fail "Could not restore $snapshot."
-	remove_page
 	reload_services || fail "The firewall did not reload."
 	end_changes
+	# After the last step that can fail: a failure restores the settings, and the
+	# page has to be there still.
+	remove_page
 	say "Rolled back. The settings from just before the rollback are saved in $BACKUP."
 	say "Reboot the router so every restored setting takes effect."
 }
@@ -1696,9 +1712,11 @@ do_uninstall() {
 	u commit network
 	u commit firewall
 	rm -f "$STATE" || fail "Could not remove $STATE."
-	remove_page
 	reload_services || fail "The firewall did not reload."
 	end_changes
+	# After the last step that can fail: a failure restores the settings, and the
+	# page has to be there still.
+	remove_page
 	if [ "$remove_pkgs" = 1 ]; then
 		# Judged by what is left, not by the exit status: opkg exits 255 after
 		# removing a package and its orphans when one dependency (kmod-wireguard) stays.

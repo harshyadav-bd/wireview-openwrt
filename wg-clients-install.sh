@@ -13,9 +13,9 @@ reload_luci() {
 	/etc/init.d/rpcd reload
 }
 
-# a half-written file is worse than none (a broken menu or ACL file), so drop it
+# half a page is worse than none (a broken file, or a menu entry without its page), so drop all of it
 fail() {
-	rm -f "$1"
+	rm -f "$VIEW" "$MENU" "$ACL" "$KEEP"
 	echo "Could not write $1 (is the overlay full?), stopping."
 	exit 1
 }
@@ -334,10 +334,11 @@ return view.extend({
 	},
 
 	getDefaults(iface) {
-		return Promise.all([
+		/* an installer run or another tab may have changed the settings since they were loaded */
+		return this.reload().then(() => Promise.all([
 			network.getWANNetworks(),
 			network.getNetwork('lan')
-		]).then(([ wans, lan ]) => {
+		])).then(([ wans, lan ]) => {
 			const wanIps = wans.flatMap(w => w.getIPAddrs()).map(a => a.split('/')[0]);
 			const lanCidr = lan ? parseCidr(lan.getIPAddrs()[0]) : null;
 
@@ -421,7 +422,7 @@ return view.extend({
 			]);
 
 			if (!defs.endpoint) {
-				ui.showModal(name, [
+				ui.showModal([ name ], [
 					E('p', { 'class': 'alert-message warning' }, [ _('Set your public address under Client settings first, then open this again.') ]),
 					buttons
 				]);
@@ -446,7 +447,7 @@ return view.extend({
 				}
 			}, [ _('Download config') ]));
 
-			ui.showModal(name, [
+			ui.showModal([ name ], [
 				isPrivateIp(defs.endpoint.replace(/:\d+$/, ''))
 					? E('p', { 'class': 'alert-message warning' }, [
 						_('%s is a private address, so this will not connect from outside your home. Set your public address under Client settings.').format(defs.endpoint)
@@ -541,7 +542,9 @@ return view.extend({
 				return uci.changes().then(changes => {
 					if (Object.keys(changes || {}).length)
 						throw new Error(_('LuCI has other unsaved changes pending. Apply or revert those first (top right), then try again.'));
-					uci.set('network', iface, 'client_endpoint', ep);
+					/* left unset, the address follows the DDNS name or the WAN IP */
+					if (ep != defs.endpoint)
+						uci.set('network', iface, 'client_endpoint', ep);
 					uci.set('network', iface, 'client_dns', servers.join(', '));
 					uci.set('network', iface, 'client_extra_ips', entries.join(', '));
 					uci.set('network', iface, 'client_home_only', route.value);

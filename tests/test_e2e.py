@@ -448,11 +448,11 @@ def plain_install(rig: Rig, mode: str = "", lan_clash: str = "") -> Installer:
 
 
 def rerun_defaults(
-    rig: Rig, ddns_kind: str | None = None, lan_clash: str | None = ""
+    rig: Rig, ddns_kind: str | None = None, lan_clash: str | None = "", client: str = ""
 ) -> Installer:
     """Run again, choose "Run setup again" and press Enter at every question.
     ``lan_clash`` is typed at the home network question; None means that
-    question must not be asked."""
+    question must not be asked. ``client`` is typed at the client name."""
     run = Installer(rig)
     run.answer(ACTION, "1")
     run.answer(PORT, "")
@@ -461,7 +461,7 @@ def rerun_defaults(
         no_lan_clash_question(run)
     else:
         run.answer(LAN_CLASH, lan_clash)
-    run.answer(CLIENT, "")
+    run.answer(CLIENT, client)
     run.answer(DDNS, "")
     if ddns_kind == "duckdns":
         run.answer(DUCK_NAME, "")
@@ -910,6 +910,24 @@ def second_run(ctx: Ctx) -> None:
         check_in(text, f"  - Client profiles no longer list {LAN_HALVES}\n{NEW_QR_NOTE}\n")
         check(not uci_has(rig.router, "network.wg0.client_extra_ips"), "client_extra_ips is still stored although the answer was no")
 
+        # A new port cuts existing devices off, so the summary must not also
+        # say that they keep working. Declined at the last question.
+        run = Installer(rig)
+        run.answer(ACTION, "1")
+        run.answer(PORT, "51821")
+        run.answer(MODE, "")
+        run.answer(LAN_CLASH, "y")
+        run.answer(CLIENT, "")
+        run.answer(DDNS, "")
+        run.answer(ADDRESS, "")
+        run.answer(APPLY, "n")
+        text = expect_exit(run, 0)
+        check_in(text, HALVES_LINE)
+        check_in(text, "  - Note: existing clients stop working until they scan a new QR code")
+        check_not_in(text, NEW_QR_NOTE)
+        check_in(text, "Nothing was changed.")
+        check(not uci_has(rig.router, "network.wg0.client_extra_ips"), "a declined run stored client_extra_ips")
+
         # Values chosen under Client settings are kept, without a question.
         rig.con.ok("uci set network.wg0.client_extra_ips=192.168.1.10/32 && uci set network.wg0.client_dns=9.9.9.9 && uci commit network")
         run = rerun_defaults(rig, lan_clash=None)
@@ -922,6 +940,18 @@ def second_run(ctx: Ctx) -> None:
         decoded = check_qr(run, rig, "wg0", "phone")
         for line in ("DNS = 9.9.9.9\n", "AllowedIPs = 0.0.0.0/0, ::/0, 192.168.1.10/32\n"):
             check_in(decoded, line, "decoded QR config")
+
+        # A client added on a later run connects at once, and the interface is
+        # not restarted for it, which would drop the clients already connected.
+        ifindex = rig.con.ok("cat /sys/class/net/wg0/ifindex")
+        run = rerun_defaults(rig, lan_clash=None, client="laptop")
+        text = expect_exit(run, 0)
+        check_in(text, 'Add client "laptop" (10.9.0.3/32)')
+        laptop_pub = uci_get(rig.router, f"network.{peer_of(rig.router, 'wg0', 'laptop')}.public_key")
+        check(laptop_pub in rig.con.ok("wg show wg0 peers").split(), "the new client is not a peer of the running interface")
+        check(rig.con.ok("cat /sys/class/net/wg0/ifindex") == ifindex, "wg0 was restarted to add a client")
+        connect(rig, check_qr(run, rig, "wg0", "laptop"))
+        ping(client, "10.9.0.1")
 
 
 def home_only(ctx: Ctx) -> None:
@@ -946,7 +976,8 @@ def home_only(ctx: Ctx) -> None:
         ping(client, "10.9.0.1")
         fetch_lanhost(client)
         address = resolve_via(client, config.dns[0])
-        check(route_dev(client, address) != "wg0", f"{address} (internet) is routed through wg0")
+        dev = route_dev(client, address)
+        check(dev not in ("", "wg0"), f"{address} (internet) is routed through {dev!r}, not the client's own connection")
         result = client.console.run(f"wget -q -T 20 -O /dev/null http://{INTERNET_NAME}/", 60)
         check(result.status == 0, f"the client lost its own internet access: {result.output}")
 
@@ -1090,9 +1121,11 @@ def lan_clash_case(ctx: Ctx) -> None:
         expect_exit(run, 0)
         decoded = check_qr(run, rig, "wg0", "phone")
         check_in(decoded, f"AllowedIPs = 0.0.0.0/0, ::/0, {LAN_HALVES}\n", "decoded QR config")
-        connect(rig, decoded)
+        config = connect(rig, decoded)
         ping(client, "10.9.0.1")
         fetch_lanhost(client)
+        address = resolve_via(client, config.dns[0])
+        check(route_dev(client, address) == "wg0", f"{address} is not routed through wg0")
         result = client.console.run(f"wget -q -T 20 -O /dev/null http://{INTERNET_NAME}/", 60)
         check(result.status == 0, f"fetching http://{INTERNET_NAME}/ through the tunnel failed: {result.output}")
 
@@ -1207,7 +1240,7 @@ def tokens_hidden(rig: Rig, text: str, tokens: Sequence[str]) -> None:
     start = text.find("did not accept the update")
     check(start >= 0, "no rejection was reported")
     shown = text[start : text.find("1) Try again", start)]
-    check("***" in shown or "Last lines of" in shown, "no log lines shown after the rejection")
+    check(re.search(r"\(token hidden\):\n {2,}\S", shown) is not None, "no log lines shown after the rejection")
     for token in tokens:
         check(token not in shown, "a token is visible in the log lines shown after the rejection")
         found = rig.con.run(f"grep -qF -- {shlex.quote(token)} /tmp/wg-install.log")
@@ -1296,6 +1329,16 @@ def ddns_duckdns(ctx: Ctx) -> None:
         check_in(text, f"DDNS works: {DUCK_HOST} points to {MOCK_PUBLIC_IP}.")
         check(duck_updates(mock, DUCK_TOKEN_NEW) == [MOCK_PUBLIC_IP], "the new token's update did not reach DuckDNS once")
         check(mock.state()["duckdns_ip"] == MOCK_PUBLIC_IP, "the mock did not register the public IP")
+
+        # Run 3: a port added to the name under Client settings (the modem
+        # forwards another one) is kept, and nothing is said to change.
+        rig.con.ok(f"uci set network.wg0.client_endpoint={DUCK_HOST}:51999 && uci commit network")
+        run = rerun_defaults(rig, "duckdns")
+        text = expect_exit(run, 0)
+        check_in(text, f"connect to {DUCK_HOST}:51999\n")
+        check_not_in(text, "existing clients stop working")
+        check(uci_get(rig.router, "network.wg0.client_endpoint") == f"{DUCK_HOST}:51999", "the port added to the DDNS name was dropped")
+        check_in(check_qr(run, rig, "wg0", "phone"), f"Endpoint = {DUCK_HOST}:51999\n", "decoded QR config")
 
 
 def cf_patches(mock: MockDdns) -> list[str]:
@@ -1514,6 +1557,13 @@ def uninstall_keep_case(ctx: Ctx) -> None:
         check(rig.con.run("ubus call luci getVersion >/dev/null 2>&1 || ubus list luci >/dev/null").status == 0, "rpcd stopped answering")
         no_updater_left(rig.router, "uninstall")
 
+        # A page install that cannot write the view (a file size limit stands in
+        # for a full overlay) leaves no part of the page behind.
+        result = rig.con.run(f"( ulimit -f 8; sh {PAGE_SCRIPT} )", 60)
+        check(result.status == 1, f"the page install did not stop with status 1: {result.output}")
+        check_in(result.output, "Could not write /www/luci-static/resources/view/wg-clients.js", "page installer output")
+        check(page_absent(rig.router), "a failed page install left some of its files")
+
 
 def uninstall_remove_case(ctx: Ctx) -> None:
     """Uninstall removing the packages the installer added, DDNS ones included."""
@@ -1719,11 +1769,11 @@ def upgrade_case(ctx: Ctx, target: str) -> None:
         # What Attended Sysupgrade clients send to the image builder.
         listed = con.run("ubus call rpc-sys packagelist")
         recorded = uci_get(rig.router, "wg_installer.main.packages").split()
-        if listed.status != 0:
+        if listed.status != 0 and not ctx.apk:
             ctx.note(f"rpc-sys packagelist: {listed.output.strip()} (no rpc-sys object on this image)")
         else:
-            found = [p for p in recorded if f'"{p}"' in listed.output]
-            ctx.note(f"rpc-sys packagelist lists {found} of {recorded}")
+            missing = [p for p in recorded if f'"{p}"' not in listed.output]
+            check(listed.status == 0 and bool(recorded) and not missing, f"rpc-sys packagelist does not list {missing or recorded}: {listed.output.strip()[:200]}")
         backups = con.ok("ls /etc/wg-installer/backups").split()
 
         flash_stock_image(ctx, rig, target)

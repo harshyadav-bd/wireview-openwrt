@@ -322,6 +322,29 @@ STORED=
 eq "stored extras: nothing stored" "" "$(stored_extra_ips)"
 unset -f uci
 
+# choose_endpoint() and ask_own_hostname() against a stand-in for uci that holds
+# $STORED as client_endpoint.
+# shellcheck disable=SC2329 # called by choose_endpoint and ask_own_hostname
+uci() {
+	[ "$*" = "-q get network.wg0.client_endpoint" ] && printf '%s\n' "$STORED"
+}
+EXISTING=1 DDNS_KIND=duckdns DDNS_HOST=myhome.duckdns.org WAN_CLASS=public
+STORED=myhome.duckdns.org:51999
+choose_endpoint
+eq "endpoint: a port added to the DDNS name is kept" "myhome.duckdns.org:51999/myhome.duckdns.org:51999" "$ENDPOINT/$CLIENT_ENDPOINT"
+for STORED in "" myhome.duckdns.org other.duckdns.org:51999 myhome.duckdns.org:99999 "myhome.duckdns.org:51999${NL}x" 203.0.113.7; do
+	choose_endpoint
+	eq "endpoint: the DDNS name replaces [$STORED]" "myhome.duckdns.org/myhome.duckdns.org" "$ENDPOINT/$CLIENT_ENDPOINT"
+done
+# Enter at the prompt takes the default it offers.
+DDNS_PREV=hostname STORED=vpn.example.com:51999
+eq "own hostname: the stored name is offered without its port" vpn.example.com \
+	"$(printf '\n' | { ask_own_hostname >/dev/null && printf '%s\n' "$DDNS_HOST"; })"
+STORED=vpn.example.com
+eq "own hostname: the stored name is offered" vpn.example.com \
+	"$(printf '\n' | { ask_own_hostname >/dev/null && printf '%s\n' "$DDNS_HOST"; })"
+unset -f uci
+
 # ---- DDNS answers -----------------------------------------------------------------
 # Everything these accept ends up in /etc/config/ddns, and for Cloudflare inside
 # single quotes in a string ddns-scripts passes to eval.

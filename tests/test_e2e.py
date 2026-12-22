@@ -1483,6 +1483,10 @@ def flash_stock_image(ctx: Ctx, rig: Rig, target: str) -> None:
     rig.router.reboot_with("sysupgrade /tmp/fw.img.gz", 900)
     release = con.ok(". /etc/openwrt_release; echo $DISTRIB_RELEASE").strip()
     check(release == target, f"after the upgrade the router runs {release}, expected {target}")
+    # dnsmasq restarts in the first seconds after a boot, and the router
+    # resolves no names meanwhile. A person takes longer than that to log in
+    # again, so the run that follows waits for a minute of uptime too.
+    con.wait_for("[ \"$(cut -d. -f1 /proc/uptime)\" -ge 60 ]", 120, 5.0)
 
 
 def upgrade_case(ctx: Ctx, target: str) -> None:

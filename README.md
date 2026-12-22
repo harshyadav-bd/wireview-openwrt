@@ -613,6 +613,11 @@ x86-64 machines run under software emulation, and a full run takes 10 to 15
 minutes. Keep the computer awake for the duration; on macOS, start the run
 with `caffeinate -i` in front.
 
+A scenario that fails in a full run and passes when run alone points at the
+computer, not the installer. The cause seen so far is a computer too busy to
+run the virtual machines at speed, where the tests' timing no longer holds.
+Use a lower `-j` in that case.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

@@ -11,7 +11,7 @@
 RAW_BASE=https://raw.githubusercontent.com/harshyadav-bd/wireview-openwrt/main
 REPO_URL=https://github.com/harshyadav-bd/wireview-openwrt
 # SHA-256 of wg-clients-install.sh; tests/unit.sh checks that it is current.
-WGC_SHA256=3fc2bea4a8edb5c1bbfa9b6686b6381f3c07f1684a018f94d629ae74a6dce415
+WGC_SHA256=ca3d6efd939efe1aebf724349ea65d0673dd222eadf48203abb46c33e11156b2
 # Answers with the caller's IPv4 address as plain text.
 PUBLIC_IP_URL=https://checkip.amazonaws.com/
 
@@ -33,6 +33,8 @@ MIN_FREE_KB=2048
 DEFAULT_PORT=51820
 DEFAULT_SUBNET=10.9.0.0/24
 DEFAULT_CLIENT=phone
+# LAN ranges that routers ship with, so many other networks use them too.
+COMMON_LANS="192.168.0.0/23 10.0.0.0/24"
 # The files wg-clients-install.sh writes; its own "remove" deletes the same four.
 PAGE_FILES="/www/luci-static/resources/view/wg-clients.js /usr/share/luci/menu.d/luci-app-wg-clients.json /usr/share/rpcd/acl.d/luci-app-wg-clients.json /lib/upgrade/keep.d/luci-app-wg-clients"
 
@@ -152,6 +154,13 @@ BEGIN {
 		print dotted(A["start"] + ARGV[3])
 		exit 0
 	}
+	if (op == "halves") {
+		if (A["bits"] == 32)
+			exit 1
+		bits = A["bits"] + 1
+		print dotted(A["start"]) "/" bits ", " dotted(A["start"] + 2 ^ (32 - bits)) "/" bits
+		exit 0
+	}
 	if (op == "class") {
 		print kind(A["ip"])
 		exit 0
@@ -175,6 +184,7 @@ BEGIN {
 #   net CIDR                   network/prefix
 #   range CIDR                 first and last address (network and broadcast)
 #   host CIDR N                the Nth address of the network
+#   halves CIDR                the network's two halves joined by ", "; exit 1 for a /32
 #   class IP                   private, cgnat or public
 #   overlap CIDR USED...       exit 0 if CIDR overlaps any USED
 #   next24 CIDR USED...        first free /24 from CIDR on, within its private block
@@ -187,6 +197,12 @@ ip4() {
 		case $a in *[!0-9./]*) return 2 ;; esac
 	done
 	awk "$IP4_AWK" "$op" "$@"
+}
+
+# CIDR: true when it shares addresses with one of COMMON_LANS.
+lan_is_common() {
+	# shellcheck disable=SC2086 # COMMON_LANS is a list
+	ip4 overlap "$1" $COMMON_LANS
 }
 
 # ---- Input validators (pure) -------------------------------------------------
@@ -343,15 +359,18 @@ endpoint_format() {
 	printf '%s:%s\n' "$1" "$2"
 }
 
-# home_only lan_net vpn_net: the page's AllowedIPs, its homeNets without empties.
+# home_only lan_net vpn_net extras: the page's AllowedIPs, its homeNets without
+# empties, followed by the extra addresses when there are any.
 client_allowed_ips() {
+	local ips
 	if [ "$1" != 1 ]; then
-		printf '%s\n' '0.0.0.0/0, ::/0'
+		ips='0.0.0.0/0, ::/0'
 	elif [ -n "$2" ]; then
-		printf '%s, %s\n' "$2" "$3"
+		ips="$2, $3"
 	else
-		printf '%s\n' "$3"
+		ips=$3
 	fi
+	printf '%s\n' "$ips${4:+, $4}"
 }
 
 # private_key address dns server_public_key allowed_ips endpoint [preshared_key]
@@ -787,6 +806,16 @@ server_cidr() {
 	return 1
 }
 
+# The stored client_extra_ips, as the page reads it: a value holding anything
+# but digits, dots, slashes, commas and spaces counts as not set, so a
+# hand-edited one cannot add lines to a profile.
+stored_extra_ips() {
+	local v
+	v=$(uci -q get "network.$IF.client_extra_ips")
+	case $v in *[!0-9./,\ ]*) v= ;; esac
+	printf '%s\n' "$v"
+}
+
 # ---- Questions (phase 1) -------------------------------------------------------
 
 ask_port() {
@@ -832,6 +861,40 @@ ask_mode() {
 	ask_valid "Send all traffic through the VPN (full) or only home network traffic (home)" "$def" valid_mode "Type full or home."
 	HOME_ONLY=0
 	[ "$ANSWER" = home ] && HOME_ONLY=1
+}
+
+# On a network that uses the same range as the home LAN, that network's own
+# route beats the VPN's, so home devices do not answer. Listing the LAN as its
+# two halves, each more specific than that route, keeps it reachable.
+# Sets LAN_HALVES (those halves; empty unless the LAN is on a common range),
+# OLD_EXTRA_IPS (client_extra_ips as stored) and EXTRA_IPS (as it will be stored;
+# empty removes it).
+ask_lan_clash() {
+	local net def=Y
+	LAN_HALVES=
+	if lan_is_common "$LAN_SUB"; then
+		net=$(ip4 net "$LAN_SUB")
+		LAN_HALVES=$(ip4 halves "$net")
+	fi
+	OLD_EXTRA_IPS=$(stored_extra_ips)
+	# Anything but the halves was chosen in the page.
+	if [ -n "$OLD_EXTRA_IPS" ] && [ "$OLD_EXTRA_IPS" != "$LAN_HALVES" ]; then
+		EXTRA_IPS=$OLD_EXTRA_IPS
+		say "Client profiles also list $OLD_EXTRA_IPS (set under Client settings in LuCI; kept)."
+		return
+	fi
+	EXTRA_IPS=
+	[ -n "$LAN_HALVES" ] || return 0
+	# On a later run the default is what is stored now.
+	[ "$EXISTING" = 1 ] && [ -z "$OLD_EXTRA_IPS" ] && def=N
+	say "Your home network $net uses a range many other networks use too."
+	say "From such a network a VPN client reaches the internet but not your home devices."
+	say "Listing your home network in client profiles as $LAN_HALVES keeps it reachable."
+	say "While the VPN is on, that network's own devices in this range are then out of reach."
+	say "Details: $REPO_URL#networks-on-the-same-range-as-your-home"
+	if confirm "Add your home network to every client profile?" "$def"; then
+		EXTRA_IPS=$LAN_HALVES
+	fi
 }
 
 # Sets CLIENT_SID (empty for a new client) and CLIENT_ADDR. Returns 1 when a
@@ -1055,6 +1118,14 @@ print_summary() {
 		say "  - Add client \"$CLIENT_NAME\" ($CLIENT_ADDR)"
 	fi
 	say "  - Clients send $traffic through the VPN and connect to $(endpoint_format "$ENDPOINT" "$PORT")"
+	if [ -n "$EXTRA_IPS" ] && [ "$EXTRA_IPS" = "$LAN_HALVES" ]; then
+		say "  - Client profiles also list $EXTRA_IPS, so home devices stay reachable from networks on the same range"
+	elif [ -z "$EXTRA_IPS" ] && [ -n "$OLD_EXTRA_IPS" ]; then
+		say "  - Client profiles no longer list $OLD_EXTRA_IPS"
+	fi
+	if [ "$EXISTING" = 1 ] && [ "$EXTRA_IPS" != "$OLD_EXTRA_IPS" ] && [ -n "$(peer_sections "$IF")" ]; then
+		say "  - Note: devices already set up keep working, and need a new QR code to get this change"
+	fi
 	case $DDNS_KIND in
 	duckdns) say "  - DDNS: DuckDNS keeps $DDNS_HOST pointing at your public IP (checked before any network change)" ;;
 	cloudflare) say "  - DDNS: Cloudflare keeps $DDNS_HOST pointing at your public IP (checked before any network change)" ;;
@@ -1136,8 +1207,10 @@ stage_network() {
 	uci_set "network.$IF.listen_port" "$PORT"
 	[ "$EXISTING" = 1 ] || uci_list "network.$IF.addresses" "$SERVER_CIDR"
 	uci_set "network.$IF.client_home_only" "$HOME_ONLY"
-	if [ -n "$LAN_IP" ] && [ -z "$(uci -q get "network.$IF.client_dns")" ]; then
-		uci_set "network.$IF.client_dns" "$LAN_IP"
+	if [ -n "$EXTRA_IPS" ]; then
+		uci_set "network.$IF.client_extra_ips" "$EXTRA_IPS"
+	else
+		uci_unset "network.$IF.client_extra_ips"
 	fi
 	if [ -n "$CLIENT_ENDPOINT" ]; then
 		uci_set "network.$IF.client_endpoint" "$CLIENT_ENDPOINT"
@@ -1369,6 +1442,40 @@ start_vpn() {
 	say "$IF is up and listening on UDP port $PORT."
 }
 
+# address: waits up to 10 seconds for a DNS listener there: a line of "netstat -lnu"
+# whose local address field is exactly that address, or every address, on port 53.
+wait_dns() {
+	local i=0
+	while [ "$i" -lt 10 ]; do
+		netstat -lnu 2>/dev/null | awk -v a="$1:53" '
+			$4 == a || $4 == "0.0.0.0:53" || $4 == ":::53" { found = 1 }
+			END { exit !found }' && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# Decided once the interface is up. Profiles get the router's VPN address for DNS:
+# its LAN address may be another router's on a network that uses the same range.
+# The LAN address stays only when nothing answers on the VPN address, and a
+# server chosen in the page is left alone.
+set_client_dns() {
+	local vpn="${SERVER_CIDR%/*}" old
+	old=$(uci -q get "network.$IF.client_dns")
+	[ -z "$old" ] || [ "$old" = "$LAN_IP" ] || return 0
+	if wait_dns "$vpn"; then
+		uci_set "network.$IF.client_dns" "$vpn"
+		[ -z "$old" ] || say "Client profiles now use $vpn for DNS instead of $LAN_IP; devices already set up keep working."
+	elif [ -n "$LAN_IP" ]; then
+		uci_set "network.$IF.client_dns" "$LAN_IP"
+		say "Nothing answers DNS on $vpn, so client profiles use $LAN_IP for DNS."
+	else
+		say "Nothing answers DNS on $vpn, and this router has no LAN address to use instead. Set a DNS server under Client settings in LuCI."
+	fi
+	[ -z "$(uci changes network 2>/dev/null)" ] || u commit network
+}
+
 apply_setup() {
 	local c
 	begin_changes
@@ -1382,6 +1489,7 @@ apply_setup() {
 		u commit "$c"
 	done
 	start_vpn
+	set_client_dns
 	end_changes
 }
 
@@ -1455,9 +1563,9 @@ show_qr() {
 	local dns lan_net="" allowed server_pub qr width cols
 	server_pub=$(public_key_of "$SERVER_PRIV")
 	dns=$(uci -q get "network.$IF.client_dns")
-	[ -n "$dns" ] || dns=${LAN_IP:-${SERVER_CIDR%/*}}
+	[ -n "$dns" ] || dns=${SERVER_CIDR%/*}
 	[ -z "$LAN_SUB" ] || lan_net=$(ip4 net "$LAN_SUB")
-	allowed=$(client_allowed_ips "$HOME_ONLY" "$lan_net" "$SUBNET")
+	allowed=$(client_allowed_ips "$HOME_ONLY" "$lan_net" "$SUBNET" "$(stored_extra_ips)")
 	# Piped, not captured: capturing would drop the config's final newline.
 	if ! qr=$(client_config "$CLIENT_PRIV" "$CLIENT_ADDR" "$dns" "$server_pub" "$allowed" \
 		"$(endpoint_format "$ENDPOINT" "$PORT")" "$CLIENT_PSK" | qrencode -t ansiutf8); then
@@ -1514,6 +1622,7 @@ do_setup() {
 	ask_port
 	ask_subnet
 	ask_mode
+	ask_lan_clash
 	ask_client
 	ask_ddns
 	choose_endpoint

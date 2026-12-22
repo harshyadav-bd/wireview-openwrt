@@ -83,6 +83,7 @@ Enter to accept the default shown in brackets.
 | `WireGuard UDP port` | `51820`, or the next port above it that nothing on the router uses | 1 to 65535, not used by another WireGuard interface or any program listening on UDP |
 | `VPN subnet` | `10.9.0.0/24`. If that is in use it says so and offers the next free /24 | A private IPv4 network (inside 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16) from /16 to /30 that overlaps no address or route on the router and no other WireGuard interface. The router takes the first address (for example 10.9.0.1). |
 | `Send all traffic through the VPN (full) or only home network traffic (home)` | `full` | `full` or `home` (see below) |
+| `Add your home network to every client profile?` | `Y` on a first install. On a later run, `Y` if client configs already list it and `N` if they do not | `y` or `n`. Asked only when your home LAN uses or includes 192.168.0.x, 192.168.1.x or 10.0.0.x, and not when you have changed **Extra addresses** under Client settings in LuCI. See [Networks on the same range as your home](#networks-on-the-same-range-as-your-home). |
 | `First client name` | `phone` | 1 to 40 letters, digits, spaces, `-` or `_`, not starting or ending with a space |
 | `DDNS: choose 1, 2, 3 or 4` | `4` (skip) | `1` DuckDNS, `2` Cloudflare, `3` I already have a hostname, `4` Skip |
 | `Apply?` | `Y` | `y` or `n` |
@@ -132,7 +133,8 @@ clients connect to that name. If you skip DDNS:
 make: the backup, the packages to install, the interface, port and address,
 the client, the address clients connect to, the DDNS setting, the firewall
 zone and rule, the LuCI page and the state file. It also lists any WireGuard
-interfaces it found and will leave untouched.
+interfaces it found and will leave untouched. When client configs will list
+your home network, or stop listing it, the summary says that too.
 
 ## What it changes on the router
 
@@ -156,8 +158,9 @@ can offer to remove them.
 | | `listen_port` | The port you chose |
 | | `addresses` | The router's VPN address, such as `10.9.0.1/24` |
 | | `client_home_only` | `0` for full tunnel, `1` for home only |
-| | `client_dns` | The router's LAN address (only if not already set) |
+| | `client_dns` | The router's VPN address, such as `10.9.0.1`, or its LAN address when nothing answers DNS on the VPN address. Any other DNS server you set yourself is kept. |
 | | `client_endpoint` | The DDNS name, your hostname, or the address you typed. Not set (and removed if present) when clients use the router's public WAN address, or a DDNS name that was already set up on the router, so the LuCI page keeps following it. |
+| | `client_extra_ips` | Your home LAN written as its two halves, such as `192.168.1.0/25, 192.168.1.128/25`, when you answer yes to the question about your home network. Not set (and removed if present) when you answer no. A value you set yourself under Client settings in LuCI is kept. See [Networks on the same range as your home](#networks-on-the-same-range-as-your-home). |
 | An unnamed section of type `wireguard_wg0` (the first client) | `description` | The client name |
 | | `public_key`, `private_key` | The client's keys, generated on the router |
 | | `allowed_ips` | The client's address, such as `10.9.0.2/32` |
@@ -251,6 +254,21 @@ never shown; Enter keeps the stored one. If you change the port or the address
 clients connect to, the summary warns that existing clients stop working until
 they scan a new QR code. The LuCI page is installed again and the QR code is
 shown again.
+
+The question about your home network (see
+[Networks on the same range as your home](#networks-on-the-same-range-as-your-home))
+is offered again when it applies, with the current state as its default: `Y`
+if client configs already list your home network, `N` if they do not. If
+your answer changes that and clients exist, the summary adds
+`Note: devices already set up keep working, and need a new QR code to get this change`.
+
+Earlier versions of this installer gave clients the router's LAN address as
+their DNS server. A later run changes that to the router's VPN address, as
+long as the router answers DNS there, and tells you so, for example:
+
+    Client profiles now use 10.9.0.1 for DNS instead of 192.168.1.1; devices already set up keep working.
+
+Any other DNS server you set yourself is left alone.
 
 Rollback and uninstall differ in what they leave behind:
 
@@ -460,6 +478,103 @@ there is no address of your own for it to point to. Your options:
 clients may not be able to connect. Check that the WAN is connected; if your
 connection is IPv6 only, the CGNAT options above apply.
 
+## Networks on the same range as your home
+
+Many networks use the same few address ranges. A stock OpenWrt router gives
+your home the addresses 192.168.1.0 to 192.168.1.255, written
+`192.168.1.0/24`, and plenty of hotels, offices and other homes use exactly
+that range. When a device connects to your VPN from such a network, two
+things go wrong:
+
+- **Home devices do not answer.** A device sends each packet by the most
+  specific route it has, that is, the one covering the fewest addresses. The
+  network the device is on has a route for exactly `192.168.1.0/24`, and with
+  full tunnel the VPN's route covers every address. So the internet works
+  through the VPN, but a packet for `192.168.1.10` stays on the network the
+  device is on, where your home device is not. With home only, the VPN's
+  route for your home is the same size as that network's, and which of the
+  two wins depends on the device.
+- **DNS asks the wrong router.** A DNS server set to your router's LAN
+  address, such as `192.168.1.1`, is somebody else's router on such a
+  network.
+
+**What the installer asks.** When your home LAN uses or includes 192.168.0.x,
+192.168.1.x or 10.0.0.x, the installer explains the problem and asks:
+
+    Your home network 192.168.1.0/24 uses a range many other networks use too.
+    From such a network a VPN client reaches the internet but not your home devices.
+    Listing your home network in client profiles as 192.168.1.0/25, 192.168.1.128/25 keeps it reachable.
+    While the VPN is on, that network's own devices in this range are then out of reach.
+    Details: https://github.com/harshyadav-bd/wireview-openwrt#networks-on-the-same-range-as-your-home
+    Add your home network to every client profile? [Y/n]:
+
+A client profile is the config a device gets from the QR code or the
+download. If you answer `y`, the installer stores your home LAN, written as
+its two halves, in the option `client_extra_ips` (see
+[What it changes on the router](#what-it-changes-on-the-router)). Every config
+generated afterwards, from the installer's QR code and from the LuCI page
+alike, lists the halves among the addresses the device sends through the VPN:
+
+    AllowedIPs = 0.0.0.0/0, ::/0, 192.168.1.0/25, 192.168.1.128/25
+
+With home only, the line is
+`AllowedIPs = 192.168.1.0/24, 10.9.0.0/24, 192.168.1.0/25, 192.168.1.128/25`.
+
+`192.168.1.0/25` is the lower half of the home LAN (192.168.1.0 to
+192.168.1.127) and `192.168.1.128/25` is the upper half (192.168.1.128 to
+192.168.1.255). Each half is more specific than the other network's
+`192.168.1.0/24`, so the device sends traffic for your home devices through
+the VPN. The tests check this with a Linux client; phones and the WireGuard
+desktop apps have not been tried with it.
+
+If you answer `n`, nothing is stored and configs do not list the halves. The
+question is not asked when your home LAN is on another range.
+
+**What it costs.** Listing the whole home LAN has two costs:
+
+- On a network that uses the same range, that network's own devices in the
+  range are out of reach while the VPN is on: a printer, the page of that
+  network's router, or a sign-in page served from that router's address. Turn
+  the VPN off for as long as you need one of them.
+- At home with the VPN left on, traffic to your home devices goes through the
+  router instead of directly.
+
+**Changing it.** Open Client settings in LuCI (see
+[Managing clients in LuCI](#managing-clients-in-luci)) and edit **Extra
+addresses**. For example, replace the halves with the single devices you need
+away from home, such as `192.168.1.10`; the costs above then apply to those
+addresses only. The installer keeps a value you changed there and does not
+ask the question again. It says, for example:
+
+    Client profiles also list 192.168.1.10 (set under Client settings in LuCI; kept).
+
+If you clear the field instead, a later run of the installer asks the question
+again, with `N` as its default.
+
+**Devices already set up** keep working with the config they have. To give one
+the extra addresses, open **QR / Config** in LuCI and scan or download its
+config again.
+
+**If your home LAN's range changes later,** the stored value still describes
+the old range. It is no longer the two halves of your LAN, so the installer
+treats it as a value you chose and keeps it. Edit **Extra addresses** under
+Client settings to match the new range.
+
+**DNS.** Whatever you answer, configs name the router's VPN address, such as
+`10.9.0.1`, as the DNS server, not its LAN address. The VPN address is not in
+your home LAN's range, so a network on that range does not get in its way.
+Another DNS server you set yourself under Client settings is kept. If nothing
+on the router answers DNS on the VPN address (on stock OpenWrt something
+does), the installer uses the LAN address and says so, for example:
+
+    Nothing answers DNS on 10.9.0.1, so client profiles use 192.168.1.1 for DNS.
+
+With the halves listed, the LAN address is reached through the VPN as well.
+
+For an interface the installer did not set up, the LuCI page names the
+interface's own address as the DNS server unless one is set under Client
+settings.
+
 ## Managing clients in LuCI
 
 After installing, log out of LuCI and log back in, then open
@@ -486,8 +601,13 @@ on the router and its clients:
   shows its QR code.
 - **Client settings** sets, for the configs the page generates: the public
   address clients connect to (`client_endpoint`), the DNS server
-  (`client_dns`), and whether they send all traffic or home network traffic
-  only (`client_home_only`). These apply the next time you scan or download a
+  (`client_dns`), extra addresses that clients also send through the VPN
+  (`client_extra_ips`), and whether they send all traffic or home network
+  traffic only (`client_home_only`). **Extra addresses** takes IPv4 addresses
+  or networks, such as `192.168.1.10` or `192.168.1.0/25`, separated by commas
+  or spaces; clearing the field removes the setting. See
+  [Networks on the same range as your home](#networks-on-the-same-range-as-your-home)
+  for what it is for. These apply the next time you scan or download a
   config; devices already set up keep their old settings.
 
 The page refuses to save while LuCI has other unsaved changes; apply or revert
@@ -539,6 +659,10 @@ If a client never shows a handshake (in LuCI, or with `wg show` on the
 router), its traffic is not reaching the router on the WireGuard port; see
 [Port forwarding and CGNAT](#port-forwarding-and-cgnat).
 
+If the internet works through the VPN but your home devices do not answer,
+the network the device is on may use the same range as your home; see
+[Networks on the same range as your home](#networks-on-the-same-range-as-your-home).
+
 ## What is tested and what is not
 
 The end-to-end tests run the installer in virtual machines (QEMU) with the
@@ -552,6 +676,10 @@ Tested on both releases:
   traffic only; a second run; rollback and uninstall.
 - An existing WireGuard interface from elsewhere, which is left untouched.
 - Subnet clashes; private, CGNAT and public WAN addresses.
+- A Linux client whose own network uses the same range as the home LAN (the
+  `lan-clash` scenario): a home device does not answer without the extra
+  addresses, and answers with them, whether they cover the whole LAN or that
+  one device.
 - Bad input, input ending mid-question, and the script piped into `sh`.
 - A failure forced in the middle of applying, after which the backup is
   restored.
@@ -568,6 +696,10 @@ Not tested:
 - **Router hardware and real internet connections.** Everything ran on
   emulated x86-64 machines, so port forwarding on a real modem, bridge mode and
   CGNAT at a real provider are described from how they work, not from a test.
+- **Phones and the WireGuard desktop apps on a network that uses the same
+  range as the home LAN.** The test for this uses a Linux client in a virtual
+  machine. Whether the WireGuard apps for phones and desktop computers handle
+  the extra addresses the same way has not been tried.
 - Attended Sysupgrade, other OpenWrt releases, IPv6 endpoints and the relay
   setups mentioned under CGNAT.
 

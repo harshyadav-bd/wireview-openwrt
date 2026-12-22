@@ -68,6 +68,7 @@ APPLY_TIMEOUT: Final = 900.0  # package installs, DDNS waits, network restart
 PORT: Final = r"WireGuard UDP port \[(\d*)\]: "
 SUBNET: Final = r"VPN subnet \[([^\]]*)\]: "
 MODE: Final = r"or only home network traffic \(home\) \[(\w+)\]: "
+LAN_CLASH: Final = r"Add your home network to every client profile\? \[(Y/n|y/N)\]: "
 CLIENT: Final = r"First client name \[([^\]]*)\]: "
 DDNS: Final = r"DDNS: choose 1, 2, 3 or 4 \[(\d)\]: "
 LOOKUP: Final = r"Look up your public IP address at \S+\? \[Y/n\]: "
@@ -80,6 +81,12 @@ DUCK_TOKEN: Final = r"DuckDNS token(?: \(Enter keeps the current one\))?: "
 CF_HOST: Final = r"Cloudflare hostname, such as vpn\.example\.com(?: \[([^\]]*)\])?: "
 CF_ZONE: Final = r"Cloudflare zone \[([^\]]*)\]: "
 CF_TOKEN: Final = r"Cloudflare API token(?: \(Enter keeps the current one\))?: "
+
+# A stock router's LAN, 192.168.1.0/24, as the two halves the installer offers
+# to list in client profiles, and what its summary says about them.
+LAN_HALVES: Final = "192.168.1.0/25, 192.168.1.128/25"
+HALVES_LINE: Final = f"  - Client profiles also list {LAN_HALVES}, so home devices stay reachable from networks on the same range"
+NEW_QR_NOTE: Final = "  - Note: devices already set up keep working, and need a new QR code to get this change"
 
 # The DDNS mock's answers (MockConfig defaults) and the test's own values.
 MOCK_PUBLIC_IP: Final = MockConfig().public_ip
@@ -283,6 +290,7 @@ def make_rig(
         vm.boot()
     rig = Rig(router, lan_vm, client_vm, hport, mock, prefix)
     copy_scripts(router, page_beside)
+    wait_dnsmasq(router)
     if mock is not None:
         qemu.trust_ca(router, mock.ca_cert_path.read_bytes())
         qemu.override_hosts(router, {name: f"{prefix}.100" for name in PROVIDER_HOSTS})
@@ -293,6 +301,17 @@ def copy_scripts(router: qemu.VM, page_beside: bool = True) -> None:
     router.console.put_file((ROOT / "wg-install.sh").read_bytes(), INSTALLER)
     if page_beside:
         router.console.put_file((ROOT / "wg-clients-install.sh").read_bytes(), PAGE_SCRIPT)
+
+
+def wait_dnsmasq(router: qemu.VM, lan_prefix: str = "192.168.1") -> None:
+    """Wait for the dnsmasq that serves DHCP on the router's LAN. dnsmasq
+    starts before the LAN is up and is restarted a few seconds after it, as
+    it is after a change of the LAN address; an installer started in between
+    finds UDP port 53 free and no resolver for its package downloads."""
+    router.console.wait_for(
+        f"logread | grep -qF 'DHCP, IP range {lan_prefix}.' && netstat -lnu | grep -q '127.0.0.1:53 '",
+        60, 1.0,
+    )
 
 
 def set_host(rig: Rig, name: str, address: str) -> None:
@@ -382,11 +401,29 @@ def expect_exit(run: Installer, status: int, timeout: float = APPLY_TIMEOUT) -> 
     return run.text
 
 
-def answer_basics(run: Installer, mode: str = "", client: str = "") -> None:
+def answer_basics(
+    run: Installer, mode: str = "", client: str = "", lan_clash: str = ""
+) -> str | None:
+    """Answer a first install's questions up to the client name, on a LAN in
+    a common range; return the default the home network question showed
+    (``Y/n`` or ``y/N``)."""
     run.answer(PORT, "")
     run.answer(SUBNET, "")
     run.answer(MODE, mode)
+    hint = run.answer(LAN_CLASH, lan_clash)
     run.answer(CLIENT, client)
+    return hint
+
+
+def no_lan_clash_question(run: Installer) -> None:
+    """The home network question must not be asked: the next prompt has to be
+    the client name, which is left for the caller to answer."""
+    # The lookahead finds the client name prompt without moving past it.
+    found = run.expect(f"(?P<asked>{LAN_CLASH})|(?={CLIENT})")
+    check(
+        found.group("asked") is None,
+        f"the home network question was asked where it must not be; last output:\n{tail(run.text)}",
+    )
 
 
 def private_wan_endpoint(run: Installer, address: str = "10.0.2.2") -> None:
@@ -395,12 +432,13 @@ def private_wan_endpoint(run: Installer, address: str = "10.0.2.2") -> None:
     run.answer(ADDRESS, address)
 
 
-def plain_install(rig: Rig, mode: str = "") -> Installer:
+def plain_install(rig: Rig, mode: str = "", lan_clash: str = "") -> Installer:
     """A first install with every default and no DDNS; the person declines
     the public IP lookup and types 10.0.2.2 (where the client finds the
-    router's forwarded port)."""
+    router's forwarded port). ``lan_clash`` is typed at the home network
+    question."""
     run = Installer(rig)
-    answer_basics(run, mode)
+    answer_basics(run, mode, lan_clash=lan_clash)
     run.answer(DDNS, "")
     private_wan_endpoint(run)
     run.answer(APPLY, "")
@@ -409,12 +447,20 @@ def plain_install(rig: Rig, mode: str = "") -> Installer:
     return run
 
 
-def rerun_defaults(rig: Rig, ddns_kind: str | None = None) -> Installer:
-    """Run again, choose "Run setup again" and press Enter at every question."""
+def rerun_defaults(
+    rig: Rig, ddns_kind: str | None = None, lan_clash: str | None = ""
+) -> Installer:
+    """Run again, choose "Run setup again" and press Enter at every question.
+    ``lan_clash`` is typed at the home network question; None means that
+    question must not be asked."""
     run = Installer(rig)
     run.answer(ACTION, "1")
     run.answer(PORT, "")
     run.answer(MODE, "")
+    if lan_clash is None:
+        no_lan_clash_question(run)
+    else:
+        run.answer(LAN_CLASH, lan_clash)
     run.answer(CLIENT, "")
     run.answer(DDNS, "")
     if ddns_kind == "duckdns":
@@ -506,9 +552,14 @@ def expected_config(vm: qemu.VM, iface: str, name: str) -> str:
     port = uci_get(vm, f"network.{iface}.listen_port") or "51820"
     if not re.search(r":\d+$", endpoint):
         endpoint = f"{endpoint}:{port}"
-    dns = uci_get(vm, f"network.{iface}.client_dns") or str(lan.ip) or str(vpn.ip)
+    dns = uci_get(vm, f"network.{iface}.client_dns") or str(vpn.ip) or str(lan.ip)
     home = uci_get(vm, f"network.{iface}.client_home_only") == "1"
     allowed = f"{lan.network}, {vpn.network}" if home else "0.0.0.0/0, ::/0"
+    # Extra addresses are appended as stored, or not at all when they hold
+    # anything but digits, ".", "/", "," and spaces.
+    extra = uci_get(vm, f"network.{iface}.client_extra_ips")
+    if re.fullmatch(r"[0-9./, ]+", extra):
+        allowed += f", {extra}"
     psk = uci_get(vm, f"network.{sid}.preshared_key")
     lines = [
         "[Interface]",
@@ -679,12 +730,19 @@ def fetch_lanhost(vm: qemu.VM) -> None:
 
 
 def resolve_via(vm: qemu.VM, server: str) -> str:
-    """Resolve INTERNET_NAME at ``server``; return its first IPv4 address."""
-    result = vm.console.run(f"nslookup {INTERNET_NAME} {server}", 30)
-    for match in re.finditer(r"^Address(?: \d+)?:\s*(\d+\.\d+\.\d+\.\d+)\s*$", result.output, re.M):
-        if match.group(1) != server:
-            return match.group(1)
-    raise Failed(f"DNS through the tunnel ({server}) did not resolve {INTERNET_NAME}:\n{result.output}")
+    """Resolve INTERNET_NAME at ``server``; return its first IPv4 address.
+    The interface events of an install restart the router's dnsmasq a few
+    seconds after the installer exits, and queries are refused meanwhile:
+    retry for 30 s."""
+    deadline = time.monotonic() + 30.0
+    while True:
+        result = vm.console.run(f"nslookup {INTERNET_NAME} {server}", 30)
+        for match in re.finditer(r"^Address(?: \d+)?:\s*(\d+\.\d+\.\d+\.\d+)\s*$", result.output, re.M):
+            if match.group(1) != server:
+                return match.group(1)
+        if time.monotonic() > deadline:
+            raise Failed(f"DNS through the tunnel ({server}) did not resolve {INTERNET_NAME}:\n{result.output}")
+        time.sleep(1.0)
 
 
 def route_dev(vm: qemu.VM, address: str) -> str:
@@ -702,7 +760,7 @@ def full_tunnel(ctx: Ctx) -> None:
     with ctx.lab("main") as lab:
         rig = make_rig(lab, lanhost=True, client=True)
         run = Installer(rig)
-        answer_basics(run)
+        check(answer_basics(run) == "Y/n", "the home network question does not default to yes on a first install")
         run.answer(DDNS, "")
         private_wan_endpoint(run)
         run.answer(APPLY, "")
@@ -712,6 +770,10 @@ def full_tunnel(ctx: Ctx) -> None:
         ctx.note(f"wg0 up {time.monotonic() - began:.1f} s after the network restart began (the installer waits up to 60 s)")
         text = expect_exit(run, 0)
         for line in (
+            "Your home network 192.168.1.0/24 uses a range many other networks use too.",
+            f"Listing your home network in client profiles as {LAN_HALVES} keeps it reachable.",
+            "Details: https://github.com/harshyadav-bd/wireview-openwrt#networks-on-the-same-range-as-your-home",
+            HALVES_LINE,
             "Install packages: luci-proto-wireguard wireguard-tools qrencode",
             "Restarting the network so it loads WireGuard",
             "wg0 is up and listening on UDP port 51820.",
@@ -721,16 +783,21 @@ def full_tunnel(ctx: Ctx) -> None:
             'Scan this with the WireGuard app for client "phone":',
         ):
             check_in(text, line)
+        # Nothing was set up before, so there is nothing to tell existing devices.
+        for line in (NEW_QR_NOTE, "Client profiles now use", "Nothing answers DNS"):
+            check_not_in(text, line)
         width = re.search(r"needs (?:a terminal at least )?(\d+) columns", text)
         check(width is not None, "no line saying how many columns the QR code needs")
         assert width is not None
         ctx.note(f"QR width line: {width.group(0)}")
         check(page_installed(rig.router), "the LuCI page files are missing")
+        check(uci_get(rig.router, "network.wg0.client_extra_ips") == LAN_HALVES, "client_extra_ips does not hold the two halves of the LAN")
+        check(uci_get(rig.router, "network.wg0.client_dns") == "10.9.0.1", "client_dns is not the router's VPN address")
         decoded = check_qr(run, rig, "wg0", "phone")
         for line in (
             "Address = 10.9.0.2/32",
-            "DNS = 192.168.1.1",
-            "AllowedIPs = 0.0.0.0/0, ::/0",
+            "DNS = 10.9.0.1",
+            f"AllowedIPs = 0.0.0.0/0, ::/0, {LAN_HALVES}",
             "Endpoint = 10.0.2.2:51820",
             "PersistentKeepalive = 25",
         ):
@@ -762,7 +829,9 @@ def full_tunnel(ctx: Ctx) -> None:
 
 
 def second_run(ctx: Ctx) -> None:
-    """Second run: /etc/config byte-identical, same keys, client still connected."""
+    """Second run: /etc/config byte-identical, same keys, client still
+    connected. Then runs on what an earlier version of the installer left,
+    with the home network added, and with values chosen under Client settings."""
     with ctx.lab("main") as lab:
         rig = make_rig(lab, client=True)
         first = plain_install(rig)
@@ -788,6 +857,7 @@ def second_run(ctx: Ctx) -> None:
         ):
             check_in(text, line)
         check_not_in(text, "existing clients stop working")
+        check_not_in(text, NEW_QR_NOTE)
         check_not_in(text, "Install packages:")
         after = config_hashes(rig.router)
         check(before == after, "/etc/config changed on the second run: " + ", ".join(diff_hashes(before, after)))
@@ -804,6 +874,55 @@ def second_run(ctx: Ctx) -> None:
         age = qemu.wg_handshake_age(client)
         check(age is not None and age < 180, f"no recent handshake after the second run (age {age})")
 
+        # What an earlier version of the installer left: no extra addresses,
+        # and the router's LAN address as the DNS server of client profiles.
+        rig.con.ok("uci delete network.wg0.client_extra_ips && uci set network.wg0.client_dns=192.168.1.1 && uci commit network")
+        run = Installer(rig)
+        run.answer(ACTION, "1")
+        run.answer(PORT, "")
+        run.answer(MODE, "")
+        check(run.answer(LAN_CLASH, "") == "y/N", "with nothing stored, the home network question does not default to no")
+        run.answer(CLIENT, "")
+        run.answer(DDNS, "")
+        run.answer(ADDRESS, "")
+        run.answer(APPLY, "")
+        text = expect_exit(run, 0)
+        check_in(text, "Client profiles now use 10.9.0.1 for DNS instead of 192.168.1.1; devices already set up keep working.")
+        for line in ("Client profiles also list", "Client profiles no longer list", NEW_QR_NOTE):
+            check_not_in(text, line)
+        check(not uci_has(rig.router, "network.wg0.client_extra_ips"), "client_extra_ips was stored although the answer was no")
+        check(uci_get(rig.router, "network.wg0.client_dns") == "10.9.0.1", "client_dns did not move to the router's VPN address")
+
+        # Yes on a later run: stored, and existing devices are told what they need.
+        run = rerun_defaults(rig, lan_clash="y")
+        text = expect_exit(run, 0)
+        check_in(text, f"{HALVES_LINE}\n{NEW_QR_NOTE}\n")
+        check_not_in(text, "Client profiles now use")
+        check(uci_get(rig.router, "network.wg0.client_extra_ips") == LAN_HALVES, "client_extra_ips does not hold the two halves of the LAN")
+        # The client, still on its first profile, works as before, also with
+        # the DNS server older profiles name.
+        ping(client, "10.9.0.1")
+        resolve_via(client, "192.168.1.1")
+
+        # No on a later run: removed again, and existing devices are told.
+        run = rerun_defaults(rig, lan_clash="n")
+        text = expect_exit(run, 0)
+        check_in(text, f"  - Client profiles no longer list {LAN_HALVES}\n{NEW_QR_NOTE}\n")
+        check(not uci_has(rig.router, "network.wg0.client_extra_ips"), "client_extra_ips is still stored although the answer was no")
+
+        # Values chosen under Client settings are kept, without a question.
+        rig.con.ok("uci set network.wg0.client_extra_ips=192.168.1.10/32 && uci set network.wg0.client_dns=9.9.9.9 && uci commit network")
+        run = rerun_defaults(rig, lan_clash=None)
+        text = expect_exit(run, 0)
+        check_in(text, "Client profiles also list 192.168.1.10/32 (set under Client settings in LuCI; kept).")
+        for line in ("so home devices stay reachable", "Client profiles no longer list", NEW_QR_NOTE, "Client profiles now use", "Nothing answers DNS"):
+            check_not_in(text, line)
+        check(uci_get(rig.router, "network.wg0.client_extra_ips") == "192.168.1.10/32", "the extra addresses chosen under Client settings were not kept")
+        check(uci_get(rig.router, "network.wg0.client_dns") == "9.9.9.9", "the DNS server chosen under Client settings was not kept")
+        decoded = check_qr(run, rig, "wg0", "phone")
+        for line in ("DNS = 9.9.9.9\n", "AllowedIPs = 0.0.0.0/0, ::/0, 192.168.1.10/32\n"):
+            check_in(decoded, line, "decoded QR config")
+
 
 def home_only(ctx: Ctx) -> None:
     """Home only: the LAN through the tunnel, the internet not. The page
@@ -818,15 +937,15 @@ def home_only(ctx: Ctx) -> None:
         check_in(run.text, "Done. Log out of LuCI, log back in, then open VPN > WireGuard Clients.")
         check(page_installed(rig.router), "the downloaded LuCI page was not installed")
         decoded = check_qr(run, rig, "wg0", "phone")
-        check_in(decoded, "AllowedIPs = 192.168.1.0/24, 10.9.0.0/24", "decoded QR config")
+        check_in(decoded, f"AllowedIPs = 192.168.1.0/24, 10.9.0.0/24, {LAN_HALVES}", "decoded QR config")
         check(uci_get(rig.router, "network.wg0.client_home_only") == "1", "client_home_only is not 1")
         check_in(run.text, "Clients send only home network traffic through the VPN")
-        connect(rig, decoded)
+        config = connect(rig, decoded)
         client = rig.client
         assert client is not None
         ping(client, "10.9.0.1")
         fetch_lanhost(client)
-        address = resolve_via(client, "192.168.1.1")
+        address = resolve_via(client, config.dns[0])
         check(route_dev(client, address) != "wg0", f"{address} (internet) is routed through wg0")
         result = client.console.run(f"wget -q -T 20 -O /dev/null http://{INTERNET_NAME}/", 60)
         check(result.status == 0, f"the client lost its own internet access: {result.output}")
@@ -869,6 +988,7 @@ def foreign_wg0(ctx: Ctx) -> None:
         check(run.answer(PORT, "") == "51821", "the default port is not the next free one (51821)")
         check(run.answer(SUBNET, "") == "10.9.1.0/24", "the default subnet did not move past wg0's")
         run.answer(MODE, "")
+        run.answer(LAN_CLASH, "")
         run.answer(CLIENT, "")
         run.answer(DDNS, "")
         private_wan_endpoint(run)
@@ -911,6 +1031,7 @@ def subnet_clash(ctx: Ctx) -> None:
         lan = "10.9.0.1/24" if ctx.apk else "10.9.0.1"
         con.ok(f"uci set network.lan.ipaddr={lan} && uci commit network && /etc/init.d/network reload")
         con.wait_for("ip -4 addr show br-lan | grep -q 'inet 10.9.0.1/24'", 60, 1.0)
+        wait_dnsmasq(rig.router, "10.9.0")
 
         run = Installer(rig)
         run.answer(PORT, "")
@@ -920,6 +1041,8 @@ def subnet_clash(ctx: Ctx) -> None:
         default = run.answer(SUBNET, "")
         check(default == "10.9.1.0/24", f"default subnet is {default}, expected 10.9.1.0/24")
         run.answer(MODE, "")
+        # 10.9.0.0/24 is not a range many networks use.
+        no_lan_clash_question(run)
         run.answer(CLIENT, "")
         run.answer(DDNS, "")
         private_wan_endpoint(run)
@@ -927,10 +1050,88 @@ def subnet_clash(ctx: Ctx) -> None:
         text = expect_exit(run, 0)
         check_in(text, "10.9.0.0/24 is already used on this router.")
         check_in(text, "wg0 is up and listening on UDP port 51820.")
+        check_not_in(text, "Client profiles also list")
         check(uci_get(rig.router, "network.wg0.addresses") == "10.9.1.1/24", "wg0 is not on 10.9.1.1/24")
+        check(not uci_has(rig.router, "network.wg0.client_extra_ips"), "client_extra_ips is stored for a LAN outside the common ranges")
         decoded = check_qr(run, rig, "wg0", "phone")
         check_in(decoded, "Address = 10.9.1.2/32", "decoded QR config")
-        check_in(decoded, "DNS = 10.9.0.1", "decoded QR config")
+        check_in(decoded, "DNS = 10.9.1.1", "decoded QR config")
+
+
+def lan_clash_case(ctx: Ctx) -> None:
+    """The client's own network uses the home LAN's range: home devices
+    answer only once its profile lists the home network, or the one device,
+    as extra addresses."""
+    with ctx.lab("same-range") as lab:
+        rig = make_rig(lab, lanhost=True, client=True)
+        client = rig.client
+        assert client is not None
+        # The client's image stores its LAN as CIDR on both releases. Its LAN
+        # port has carrier although nothing is plugged in, so the route exists.
+        client.console.ok("uci set network.lan.ipaddr=192.168.1.50/24 && uci commit network && /etc/init.d/network reload")
+        client.console.wait_for("ip -4 addr show br-lan | grep -q 'inet 192.168.1.50/24'", 60, 1.0)
+
+        # Declined: the client's own network hides the home LAN, but not DNS.
+        run = plain_install(rig, lan_clash="n")
+        decoded = check_qr(run, rig, "wg0", "phone")
+        check_in(decoded, "AllowedIPs = 0.0.0.0/0, ::/0\n", "decoded QR config")
+        config = connect(rig, decoded)
+        ping(client, "10.9.0.1")
+        dev = route_dev(client, qemu.LANHOST_ADDRESS)
+        check(dev == "br-lan", f"{qemu.LANHOST_ADDRESS} is routed through {dev!r}, not the client's own network")
+        result = client.console.run(f"wget -q -T 5 -O - {LANHOST_URL}", 30)
+        check(result.status != 0, "the LAN host answered a client whose own network uses its range")
+        dns = config.dns[0]
+        check(route_dev(client, dns) == "wg0", f"the profile's DNS server {dns} is not routed through wg0")
+        resolve_via(client, dns)
+
+        # Accepted on a later run: each half beats the client's own /24.
+        run = rerun_defaults(rig, lan_clash="y")
+        expect_exit(run, 0)
+        decoded = check_qr(run, rig, "wg0", "phone")
+        check_in(decoded, f"AllowedIPs = 0.0.0.0/0, ::/0, {LAN_HALVES}\n", "decoded QR config")
+        connect(rig, decoded)
+        ping(client, "10.9.0.1")
+        fetch_lanhost(client)
+        result = client.console.run(f"wget -q -T 20 -O /dev/null http://{INTERNET_NAME}/", 60)
+        check(result.status == 0, f"fetching http://{INTERNET_NAME}/ through the tunnel failed: {result.output}")
+
+        # One device chosen under Client settings: kept, and only it is reachable.
+        rig.con.ok(f"uci set network.wg0.client_extra_ips={qemu.LANHOST_ADDRESS}/32 && uci commit network")
+        run = rerun_defaults(rig, lan_clash=None)
+        expect_exit(run, 0)
+        decoded = check_qr(run, rig, "wg0", "phone")
+        check_in(decoded, f"AllowedIPs = 0.0.0.0/0, ::/0, {qemu.LANHOST_ADDRESS}/32\n", "decoded QR config")
+        connect(rig, decoded)
+        ping(client, "10.9.0.1")
+        fetch_lanhost(client)
+        dev = route_dev(client, "192.168.1.20")
+        check(dev == "br-lan", f"192.168.1.20, which the profile does not list, is routed through {dev!r}")
+
+
+def lan_only_dns_case(ctx: Ctx) -> None:
+    """dnsmasq answers only on the LAN: nothing answers DNS on the router's
+    VPN address, so client profiles keep its LAN address."""
+    with ctx.lab("lan-only-dns") as lab:
+        rig = make_rig(lab)
+        con = rig.con
+        con.ok("uci add_list dhcp.@dnsmasq[0].interface=lan && uci commit dhcp")
+        con.ok("/etc/init.d/dnsmasq restart >/dev/null 2>&1")
+        # The router's own lookups, for the package downloads, go through it.
+        con.wait_for("netstat -lnu | grep -q '127.0.0.1:53 '", 60, 1.0)
+        run = plain_install(rig)
+        check(con.run("netstat -lnu | grep -q ' 10.9.0.1:53 '").status != 0, "dnsmasq answers on 10.9.0.1 although it was limited to the LAN")
+        check_in(run.text, "Nothing answers DNS on 10.9.0.1, so client profiles use 192.168.1.1 for DNS.")
+        check(uci_get(rig.router, "network.wg0.client_dns") == "192.168.1.1", "client_dns is not the router's LAN address")
+        check(con.ok("uci changes").strip() == "", "uncommitted UCI changes left")
+        decoded = check_qr(run, rig, "wg0", "phone")
+        check_in(decoded, "DNS = 192.168.1.1\n", "decoded QR config")
+
+
+def lan_clash(ctx: Ctx) -> None:
+    """A client on a network with the home LAN's range; DNS when nothing
+    answers on the VPN address."""
+    in_parallel(ctx, {"same-range": lambda: lan_clash_case(ctx), "lan-only-dns": lambda: lan_only_dns_case(ctx)})
 
 
 def wan_case(ctx: Ctx, kind: str) -> None:
@@ -1085,6 +1286,7 @@ def ddns_duckdns(ctx: Ctx) -> None:
         run.answer(ACTION, "1")
         run.answer(PORT, "")
         run.answer(MODE, "")
+        run.answer(LAN_CLASH, "")
         run.answer(CLIENT, "")
         check(run.answer(DDNS, "") == "1", "DuckDNS is not the default on the second run")
         check(run.answer(DUCK_NAME, "") == DUCK_DOMAIN, "the stored subdomain is not offered")
@@ -1147,6 +1349,7 @@ def ddns_cloudflare(ctx: Ctx) -> None:
         run.answer(ACTION, "1")
         run.answer(PORT, "")
         run.answer(MODE, "")
+        run.answer(LAN_CLASH, "")
         run.answer(CLIENT, "")
         run.answer(DDNS, "2")
         run.answer(CF_HOST, CF_HOSTNAME)
@@ -1180,6 +1383,7 @@ def ddns_cloudflare(ctx: Ctx) -> None:
         run.answer(ACTION, "1")
         run.answer(PORT, "")
         run.answer(MODE, "")
+        run.answer(LAN_CLASH, "")
         run.answer(CLIENT, "")
         check(run.answer(DDNS, "") == "2", "Cloudflare is not the default on the next run")
         check(run.answer(CF_HOST, "") == CF_HOSTNAME, "the stored hostname is not offered")
@@ -1195,6 +1399,7 @@ def ddns_cloudflare(ctx: Ctx) -> None:
         run.answer(ACTION, "1")
         run.answer(PORT, "")
         run.answer(MODE, "")
+        run.answer(LAN_CLASH, "")
         run.answer(CLIENT, "")
         run.answer(DDNS, "1")
         run.answer(DUCK_NAME, DUCK_DOMAIN)
@@ -1381,6 +1586,8 @@ def bad_input(ctx: Ctx) -> None:
         for bad in ("both", "FULL"):
             run.refused(MODE, bad, "Type full or home.")
         run.answer(MODE, "")
+        run.refused(LAN_CLASH, "maybe", "Please answer y or n.")
+        run.answer(LAN_CLASH, "")
         name_msg = "Use 1 to 40 letters, digits, spaces, - or _."
         for bad in ("a'b", "$(reboot)", "x" * 41, "a.b"):
             run.refused(CLIENT, bad, name_msg)
@@ -1405,6 +1612,7 @@ def bad_input(ctx: Ctx) -> None:
             if where == APPLY:
                 run.answer(SUBNET, "")
                 run.answer(MODE, "")
+                run.answer(LAN_CLASH, "")
                 run.answer(CLIENT, "")
                 run.answer(DDNS, "")
                 private_wan_endpoint(run)
@@ -1625,6 +1833,7 @@ SCENARIOS: Final[dict[str, tuple[str, Callable[[Ctx], None]]]] = {
     "home-only": ("home only, page from GitHub", home_only),
     "foreign-wg": ("foreign wg0", foreign_wg0),
     "subnet-clash": ("subnet clash", subnet_clash),
+    "lan-clash": ("home LAN on a common range", lan_clash),
     "wan": ("WAN private / CGNAT / public", wan_kinds),
     "ddns": ("DDNS: DuckDNS and Cloudflare", ddns_providers),
     "rollback": ("rollback and uninstall", rollback_uninstall),

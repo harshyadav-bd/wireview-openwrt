@@ -204,15 +204,20 @@ function clientDefaults(iface, wanIps, lanIp, lanNet) {
 	const ddns = uci.sections('ddns', 'service').find(s => s.enabled == '1' && s.lookup_host);
 	const net = serverSubnet(iface);
 	const server = uci.get('network', iface);
+	/* as "uci get" prints it, so the installer's configs carry the same text */
+	const extra = server.client_extra_ips;
+	const extraIps = Array.isArray(extra) ? extra.join(' ') : extra || '';
 
 	return {
 		endpoint: server.client_endpoint || ddns?.lookup_host || wanIps.find(ip => !isPrivateIp(ip)) || wanIps[0] || '',
-		dns: server.client_dns || lanIp || (net ? intToIp(net.ip) : ''),
+		dns: server.client_dns || (net ? intToIp(net.ip) : lanIp) || '',
 		homeOnly: server.client_home_only == '1',
 		homeNets: [
 			lanNet,
 			net ? '%s/%d'.format(intToIp(net.start), net.bits) : null
-		].filter(n => n)
+		].filter(n => n),
+		/* anything but addresses counts as not set, so a hand-edited value cannot add lines to a config */
+		extraIps: /^[0-9.\/, ]+$/.test(extraIps) ? extraIps : ''
 	};
 }
 
@@ -229,7 +234,7 @@ function buildConfig(iface, peer, serverPub, defs) {
 		'[Peer]',
 		'PublicKey = ' + serverPub,
 		peer.preshared_key ? 'PresharedKey = ' + peer.preshared_key : null,
-		'AllowedIPs = ' + (defs.homeOnly ? defs.homeNets.join(', ') : '0.0.0.0/0, ::/0'),
+		'AllowedIPs = ' + (defs.homeOnly ? defs.homeNets.join(', ') : '0.0.0.0/0, ::/0') + (defs.extraIps ? ', ' + defs.extraIps : ''),
 		'Endpoint = ' + endpoint,
 		'PersistentKeepalive = 25',
 		''
@@ -501,6 +506,7 @@ return view.extend({
 			]);
 			const endpoint = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'id': 'wgc-endpoint', 'placeholder': 'vpn.example.com' });
 			const dns = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'id': 'wgc-dns' });
+			const extra = E('input', { 'type': 'text', 'class': 'cbi-input-text', 'id': 'wgc-extra' });
 			const route = E('select', { 'class': 'cbi-input-select', 'id': 'wgc-route' }, [
 				E('option', { 'value': '0' }, [ _('All traffic') ]),
 				E('option', { 'value': '1' }, [ _('Home network only') ])
@@ -509,17 +515,22 @@ return view.extend({
 
 			endpoint.value = defs.endpoint;
 			dns.value = defs.dns;
+			extra.value = defs.extraIps;
 			route.value = defs.homeOnly ? '1' : '0';
 
 			const save = () => {
 				const ep = endpoint.value.trim();
 				const servers = dns.value.split(/[\s,]+/).filter(s => s);
+				const entries = extra.value.split(/[\s,]+/).filter(s => s);
 				let problem = null;
 
 				if (!/^(\[[0-9a-fA-F:]+\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:\d{1,5})?$/.test(ep))
 					problem = _('Enter a hostname or IP address, with no https:// in front.');
 				else if (servers.some(s => ipToInt(s) == null && !/^[0-9a-fA-F:]*:[0-9a-fA-F:]+$/.test(s)))
 					problem = _('DNS has to be an IP address.');
+				/* parseCidr checks the ranges; the pattern checks the form, since parseCidr takes "1.2.3.4/" and WireGuard refuses "01.2.3.4" */
+				else if (entries.some(s => !/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}(\/(0|[1-9]\d?))?$/.test(s) || !parseCidr(s)))
+					problem = _('Extra addresses have to be IPv4 addresses or networks.');
 
 				if (problem) {
 					dom.content(error, [ problem ]);
@@ -532,6 +543,7 @@ return view.extend({
 						throw new Error(_('LuCI has other unsaved changes pending. Apply or revert those first (top right), then try again.'));
 					uci.set('network', iface, 'client_endpoint', ep);
 					uci.set('network', iface, 'client_dns', servers.join(', '));
+					uci.set('network', iface, 'client_extra_ips', entries.join(', '));
 					uci.set('network', iface, 'client_home_only', route.value);
 					return uci.save();
 				}).then(() => callApply(0, false)).then(() => this.reload()).then(ui.hideModal).catch(showError);
@@ -540,6 +552,7 @@ return view.extend({
 			ui.showModal(_('Client settings'), [
 				field('wgc-endpoint', _('Public address'), _('What clients connect to: your DDNS name or public IP. Add :port only if your modem forwards a different port.'), endpoint),
 				field('wgc-dns', _('DNS server'), _('Normally the router itself.'), dns),
+				field('wgc-extra', _('Extra addresses'), _('Home devices to reach from networks on the same range as your home, for example 192.168.1.10 or 192.168.1.0/25.'), extra),
 				field('wgc-route', _('Send through the VPN'), _('Applies the next time you scan or download a config. Devices already set up keep their old settings.'), route),
 				error,
 				E('div', { 'class': 'right' }, [

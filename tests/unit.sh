@@ -90,6 +90,15 @@ eq "range 255.255.255.254/31" "255.255.255.254 255.255.255.255" "$(ip4 range 255
 eq "range 10.9.0.6/30" "10.9.0.4 10.9.0.7" "$(ip4 range 10.9.0.6/30)"
 eq "host 1 of 10.9.0.0/24" 10.9.0.1 "$(ip4 host 10.9.0.0/24 1)"
 
+# ---- IPv4 helper: the two halves of a network ------------------------------------
+
+HALVES="192.168.1.0/25, 192.168.1.128/25"
+eq "halves 192.168.1.0/24" "$HALVES" "$(ip4 halves 192.168.1.0/24)"
+eq "halves from a host address" "$HALVES" "$(ip4 halves 192.168.1.77/24)"
+eq "halves 10.0.0.0/8" "10.0.0.0/9, 10.128.0.0/9" "$(ip4 halves 10.0.0.0/8)"
+eq "halves 10.9.0.4/30" "10.9.0.4/31, 10.9.0.6/31" "$(ip4 halves 10.9.0.4/30)"
+rejects "halves: a /32 has none" ip4 halves 192.168.1.1/32
+
 # ---- IPv4 helper: classification, range edges -----------------------------------
 
 check_class() {
@@ -124,6 +133,14 @@ accepts "overlap: last address" ip4 overlap 10.9.0.0/24 10.9.0.255
 rejects "overlap: just after" ip4 overlap 10.9.0.0/24 10.9.1.0
 rejects "overlap: just before" ip4 overlap 10.9.0.0/24 10.8.255.255
 rejects "overlap: invalid entries ignored" ip4 overlap 10.9.0.0/24 10.9.0.300 10.9.0.0/40
+
+for v in 192.168.1.1/24 192.168.0.1/24 192.168.0.0/16 10.0.0.1/24; do
+	accepts "common LAN $v" lan_is_common "$v"
+done
+for v in 192.168.2.1/24 10.9.0.1/24 172.16.0.1/24; do
+	rejects "common LAN rejects $v" lan_is_common "$v"
+done
+rejects "common LAN rejects empty" lan_is_common ""
 
 # ---- IPv4 helper: next free /24 --------------------------------------------------
 
@@ -250,6 +267,9 @@ eq "endpoint: bare colon gets the port, as the page does" "host::51820" "$(endpo
 eq "allowed: full" "0.0.0.0/0, ::/0" "$(client_allowed_ips 0 192.168.1.0/24 10.9.0.0/24)"
 eq "allowed: home" "192.168.1.0/24, 10.9.0.0/24" "$(client_allowed_ips 1 192.168.1.0/24 10.9.0.0/24)"
 eq "allowed: home without LAN" 10.9.0.0/24 "$(client_allowed_ips 1 "" 10.9.0.0/24)"
+eq "allowed: full with extras" "0.0.0.0/0, ::/0, $HALVES" "$(client_allowed_ips 0 192.168.1.0/24 10.9.0.0/24 "$HALVES")"
+eq "allowed: home with extras" "192.168.1.0/24, 10.9.0.0/24, $HALVES" "$(client_allowed_ips 1 192.168.1.0/24 10.9.0.0/24 "$HALVES")"
+eq "allowed: empty extras add nothing" "0.0.0.0/0, ::/0" "$(client_allowed_ips 0 192.168.1.0/24 10.9.0.0/24 "")"
 
 KEY_B=CJmRkCZvMV0wN6v5WFTyhkhwTx6v/gPjcZKyFT1BuXY=
 
@@ -280,6 +300,27 @@ printf '%s\n' "[Interface]" "PrivateKey = $KEY_A" "Address = 10.9.0.2/32" "DNS =
 	"Endpoint = 10.0.2.2:51820" "PersistentKeepalive = 25" >"$TMP/psk.expected"
 client_config "$KEY_A" 10.9.0.2/32 192.168.1.1 "$KEY_B" "0.0.0.0/0, ::/0" 10.0.2.2:51820 "$KEY_A" >"$TMP/psk.actual"
 if cmp -s "$TMP/psk.expected" "$TMP/psk.actual"; then pass "config: preshared key after PublicKey"; else flunk "config: preshared key differs"; fi
+
+printf '%s\n' "[Interface]" "PrivateKey = $KEY_A" "Address = 10.9.0.2/32" "DNS = 10.9.0.1" "" \
+	"[Peer]" "PublicKey = $KEY_B" "AllowedIPs = 0.0.0.0/0, ::/0, 192.168.1.0/25, 192.168.1.128/25" \
+	"Endpoint = 203.0.113.7:51820" "PersistentKeepalive = 25" >"$TMP/extras.expected"
+client_config "$KEY_A" 10.9.0.2/32 10.9.0.1 "$KEY_B" "$(client_allowed_ips 0 192.168.1.0/24 10.9.0.0/24 "$HALVES")" \
+	"$(endpoint_format 203.0.113.7 51820)" >"$TMP/extras.actual"
+if cmp -s "$TMP/extras.expected" "$TMP/extras.actual"; then pass "config: extra addresses end AllowedIPs"; else flunk "config: extra addresses differ"; fi
+
+# stored_extra_ips() against a stand-in for uci that holds $STORED.
+# shellcheck disable=SC2329 # called by stored_extra_ips
+uci() {
+	[ "$*" = "-q get network.wg0.client_extra_ips" ] && printf '%s\n' "$STORED"
+}
+STORED=$HALVES
+eq "stored extras: a clean value is used as it is" "$HALVES" "$(stored_extra_ips)"
+for STORED in "192.168.1.10${NL}192.168.1.11" "192.168.1.10${TAB}192.168.1.11" 192.168.1.x '$(reboot)'; do
+	eq "stored extras: [$STORED] counts as not set" "" "$(stored_extra_ips)"
+done
+STORED=
+eq "stored extras: nothing stored" "" "$(stored_extra_ips)"
+unset -f uci
 
 # ---- DDNS answers -----------------------------------------------------------------
 # Everything these accept ends up in /etc/config/ddns, and for Cloudflare inside

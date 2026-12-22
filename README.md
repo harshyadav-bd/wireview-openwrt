@@ -1,29 +1,79 @@
-# wireview-openwrt
+# WireView: a simple UI for managing WireGuard on OpenWrt
 
-One command that turns an OpenWrt 24.10 or 25.12 router into a WireGuard VPN
-server. It installs the packages it needs, sets up the VPN interface and
-firewall, and adds a LuCI page (VPN > WireGuard Clients) for adding and
-removing clients. It can also set up a DDNS name. At the end it prints the
-first client's QR code in the terminal, ready to scan with the WireGuard app.
+WireView is a web UI for managing a WireGuard VPN server on an OpenWrt router.
+It adds one page to LuCI, OpenWrt's web interface. There you add a client by
+typing a name and scanning a QR code, see who is connected, and disable or
+delete a client with a button.
 
-Already running WireGuard on the router? You can
-[install only the page](#already-have-wireguard-install-only-the-luci-page).
+- **No WireGuard on the router yet?** [One command](#install) sets up the
+  whole server (packages, VPN interface, firewall and, if you want, a DDNS
+  name) and installs WireView with it.
+- **Already running WireGuard?**
+  [Install only WireView](#already-have-wireguard-install-only-wireview). It
+  works with the interfaces and clients you have.
 
-<img src="docs/screenshots/luci-clients-page.png" alt="The WireGuard Clients page in LuCI: two clients with green online dots, their VPN addresses, last handshake, data use, and buttons for QR / Config, Disable and Delete">
+<img src="docs/screenshots/luci-clients-page.png" alt="WireView in LuCI on OpenWrt: the WireGuard Clients page with two clients, green online dots, their VPN addresses, last handshake, data use, and buttons for QR / Config, Disable and Delete">
+
+## What WireView does
+
+- **Add a client in seconds.** Type a name. WireView generates the keys, gives
+  the client the next free VPN address and shows a QR code to scan with the
+  WireGuard app.
+- **See who is connected.** Every client has a dot that is green while it is
+  connected, its last handshake and its data use. The page refreshes every
+  5 seconds.
+- **Get a client's QR code or config file again at any time.** The QR code is
+  for phones, the `.conf` file for the WireGuard desktop apps.
+- **Disable, enable or delete a client.** The change applies straight away,
+  normally without interrupting the other clients.
+- **Choose what clients send through the VPN.** Everything (full tunnel) or
+  only traffic for your home network (split tunnel), along with the DNS server
+  and the address clients connect to.
+- **Part of LuCI, not another service.** No Docker, no extra program running
+  on the router, no separate port or password. WireView sits behind LuCI's own
+  login and looks like the rest of it. Clients are stored as ordinary
+  WireGuard peers in OpenWrt's own settings, so they keep working if you
+  remove WireView.
+
+## Why we built it
+
+WireGuard runs well on OpenWrt, but looking after it is less intuitive than it
+should be. In stock LuCI, clients are peers on a tab inside the interface's
+edit dialog under Network > Interfaces. For each one you generate a key pair,
+pick an address nobody else uses and fill in the allowed IPs yourself. The QR
+code is behind one more dialog, a change can need a restart of the interface
+before it takes effect, and who is connected is shown on a different page
+(Status > WireGuard). It all works, but it is a lot of steps to let a new
+phone in.
+
+WireView puts those jobs on one page. If you have used wg-easy, it is the same
+idea, built as a LuCI page.
+
+Getting to a working server in the first place is a chore of its own:
+packages, the VPN interface, a firewall zone and rule, DDNS, port forwarding.
+So WireView comes with an installer that does that setup end to end with one
+command.
 
 ## Install
 
-Log in to the router over SSH as root (for example `ssh root@192.168.1.1`) and
-run:
+Both ways need OpenWrt 24.10 or 25.12 with LuCI; other releases are untested.
+Log in to the router over SSH as root (for example `ssh root@192.168.1.1`)
+and run one of the two commands below.
+
+### Set up WireGuard and WireView with one command
+
+For a router that has no WireGuard server yet:
 
     wget -O /tmp/wg.sh https://raw.githubusercontent.com/harshyadav-bd/wireview-openwrt/main/wg-install.sh && sh /tmp/wg.sh
 
-The script asks a few questions and then lists every change it is about to
-make. Nothing on the router changes until you confirm at `Apply? [Y/n]`.
+The installer sets up the packages, the VPN interface and the firewall, and
+installs WireView. It can also set up a DDNS name. It asks a few questions and
+then lists every change it is about to make. Nothing on the router changes
+until you confirm at `Apply? [Y/n]`. At the end it prints the first client's
+QR code in the terminal, ready to scan with the WireGuard app.
 
 You need:
 
-- OpenWrt 24.10 or 25.12 with LuCI. Other releases are untested.
 - Internet access from the router and about 2 MB free space.
 - No unsaved settings changes pending in LuCI.
 
@@ -31,7 +81,7 @@ The installer is tested in virtual machines with the official x86-64 images of
 OpenWrt 24.10.8 and 25.12.7, not on router hardware, and its DDNS setup against
 a local stand-in for DuckDNS and Cloudflare, not the real services.
 
-### What it asks
+#### What it asks
 
 Press Enter to accept the default.
 
@@ -44,29 +94,29 @@ Press Enter to accept the default.
 | First client name | `phone` | |
 | DDNS | Skip | DuckDNS, Cloudflare, a hostname you already have, or skip. See [DDNS](#ddns). |
 
-### Already have WireGuard? Install only the LuCI page
+### Already have WireGuard? Install only WireView
 
-If the router already runs a WireGuard server and you only want the page for
+If the router already runs a WireGuard server and you only want WireView for
 managing its clients, run this instead:
 
     wget -O /tmp/wg-clients.sh https://raw.githubusercontent.com/harshyadav-bd/wireview-openwrt/main/wg-clients-install.sh && sh /tmp/wg-clients.sh
 
-It asks nothing and changes no settings; it only adds the page (and
-`luci-proto-wireguard`, if missing). Afterwards, open **Client settings** on
-the page once to check the public address clients connect to.
+It asks nothing and changes no settings; it only adds WireView (and
+`luci-proto-wireguard`, if missing). Afterwards, open **Client settings** in
+WireView once to check the public address clients connect to.
 **QR / Config** works only for clients whose private key is stored on the
-router, which includes every client you add through the page.
+router, which includes every client you add through WireView.
 
-`sh /tmp/wg-clients.sh remove` takes the page off again and leaves your
+`sh /tmp/wg-clients.sh remove` takes WireView off again and leaves your
 clients alone.
 
 Do not use the full installer for this: it would set up a second WireGuard
 interface beside the one you have.
 
-## Managing clients in LuCI
+## Using WireView
 
-After installing, log out of LuCI and log back in, then open
-**VPN > WireGuard Clients**:
+WireView is in LuCI's menu as **VPN > WireGuard Clients**. After installing,
+log out of LuCI and log back in, then open it:
 
 <img src="docs/screenshots/luci-menu.png" alt="The LuCI menu bar with VPN open, showing the WireGuard Clients entry" width="682">
 
@@ -80,7 +130,8 @@ After installing, log out of LuCI and log back in, then open
   full tunnel or home only. Devices already set up keep their old settings
   until they scan or download their config again.
 
-The dot next to a client is green while it is connected.
+The dot next to a client is green while it is connected. A router with more
+than one WireGuard interface gets a list of clients for each.
 
 ## DDNS
 
@@ -178,7 +229,7 @@ again to get the change.
 
 ## Running it again, rollback and uninstall
 
-Run the install command again and the script offers a menu. You can also go
+Run the setup command again and the script offers a menu. You can also go
 straight to rollback or uninstall:
 
     sh /tmp/wg.sh rollback
@@ -188,7 +239,7 @@ straight to rollback or uninstall:
   defaults, and keeps the server keys and every client. If you change the port
   or the address clients connect to, existing clients need a new QR code.
 - **Uninstall** removes only what the installer added: the VPN interface and
-  its clients, the firewall zone and rule, the DDNS entry and the LuCI page.
+  its clients, the firewall zone and rule, the DDNS entry and WireView.
   It asks whether to remove the packages too. Everything else stays.
 - **Rollback** puts every settings file back exactly as it was before the
   first install. **Other changes you made since (Wi-Fi, LAN, port
@@ -198,10 +249,11 @@ straight to rollback or uninstall:
 ## Firmware upgrades
 
 A firmware upgrade that keeps settings keeps the VPN settings, keys, clients
-and the LuCI page. A stock image does not contain the WireGuard packages,
-though, so the VPN is down until they are back: run the
-[install command](#install) again, choose `1` (Run setup again) and press
-Enter at every question. Your devices reconnect without a new QR code.
+and WireView. A stock image does not contain the WireGuard packages, though,
+so the VPN is down until they are back: run the
+[setup command](#set-up-wireguard-and-wireview-with-one-command) again,
+choose `1` (Run setup again) and press Enter at every question. Your devices
+reconnect without a new QR code.
 
 Attended Sysupgrade keeps installed packages, so the VPN should come back by
 itself. This route is untested.
@@ -210,7 +262,7 @@ itself. This route is untested.
 
 - WireGuard interfaces the installer did not create are never modified.
 - VPN clients can reach the router itself, including LuCI and SSH.
-- Client private keys are stored on the router, so that the page can show a
+- Client private keys are stored on the router, so that WireView can show a
   QR code again later.
 - Before each change, the installer saves a copy of `/etc/config` in
   `/etc/wg-installer/backups/`. **The backups contain the VPN's private keys
@@ -234,7 +286,7 @@ by hand:
 - **The internet works through the VPN but home devices do not answer.** See
   [Networks on the same range as your home](#networks-on-the-same-range-as-your-home).
 - **The QR code looks broken.** Widen the terminal window and run the
-  installer again, or use QR / Config in LuCI.
+  installer again, or use QR / Config in WireView.
 - **Installing packages failed.** Usually the router could not reach the
   package server or is out of space. Your settings were restored; run the
   installer again.
